@@ -573,6 +573,7 @@ def test_groups_mentioned_in_a_reason(text, refs, links):
 def server(burst, monkeypatch, capsys):
     root, rep, manifest, groups = burst
     pc.write_review_html(root, rep, manifest, groups)
+    monkeypatch.setattr(socket, "getfqdn", lambda *a: time.sleep(60))  # 有的 Mac 上反查域名很慢, 不能依赖它
     box = {}
     t = threading.Thread(target=lambda: box.update(saved=pc.serve_review(root, rep, manifest, False, 0)), daemon=True)
     t.start()

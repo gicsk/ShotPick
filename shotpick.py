@@ -2812,6 +2812,7 @@ def serve_review(root: Path, rep_dir: Path, manifest: dict, open_browser: bool, 
     import functools
     import http.server
     import secrets
+    import socketserver
     import webbrowser
     from collections import OrderedDict
     from urllib.parse import parse_qs, quote, urlparse
@@ -2826,6 +2827,11 @@ def serve_review(root: Path, rep_dir: Path, manifest: dict, open_browser: bool, 
     class Server(http.server.ThreadingHTTPServer):
         # Windows 上开着这个选项时, 两个程序可以同时占用同一个端口, 请求不知道会到哪一个
         allow_reuse_address = sys.platform != "win32"
+
+        def server_bind(self):
+            # HTTPServer 会顺便反查本机的域名, 有的 Mac 上要等几秒到几十秒才返回; 这里用不到, 跳过
+            socketserver.TCPServer.server_bind(self)
+            self.server_name, self.server_port = self.server_address[:2]
 
         def handle_error(self, request, client_address):
             if isinstance(sys.exc_info()[1], ConnectionError):
