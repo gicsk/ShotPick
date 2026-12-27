@@ -1,0 +1,129 @@
+# shotpick.py 配置文件 —— 所有项均可省略, 省略时使用脚本内默认值
+# 命令行参数优先级最高: --keep / --provider / --rpm / --ai / --action 会覆盖这里
+
+grouping:
+  time_gap_seconds: 120      # 相邻两张拍摄间隔超过此秒数 => 一定不是同一组
+  phash_threshold: 20        # 感知哈希汉明距离阈值(0~64), 分组太碎就调大, 误合并就调小
+  use_clip: false            # 同景但机位角度差异大时建议开启(需 pip install transformers torch)
+  clip_threshold: 0.88
+  join_rule: majority        # majority=与组内多数照片相似才加入(推荐) / any=像任意一张就加入(容易把不同场景串成一组)
+  frame_crop: true           # 计算相似度前裁掉四周的大片黑框(隔着车窗拍的窗框等), 只比较框内景物
+
+scoring:
+  weights:                   # 本地综合分权重(自动归一化)
+    sharpness: 0.45          # 清晰度(Laplacian 方差)
+    aesthetic: 0.40          # 美学模型评分
+    exposure: 0.15           # 曝光质量
+  # 组内比较方式: 和组内最好的那张比, 差距 <= tol 算打平, >= sat 算明显更差, 中间线性过渡。
+  # 这样连拍之间 1% 级别的噪声差异不会被当成真差距。sharpness/aesthetic 是比例, exposure 是扣分差值。
+  tolerance:
+    sharpness: {tol: 0.10, sat: 0.50}   # 清晰度差 10% 以内算一样, 差 50% 以上算明显糊
+    aesthetic: {tol: 0.03, sat: 0.12}   # 美学分差 3% 以内算一样
+    exposure:  {tol: 0.05, sat: 0.30}
+  use_aesthetic_model: true  # 需要 pip install pyiqa torch, 未安装会自动降级
+  aesthetic_metric: topiq_iaa  # pyiqa 中"越高越好"的美学模型: topiq_iaa(推荐) / laion_aes / nima
+  aesthetic_long_edge: 1024  # 送入美学模型的缩略图长边(不再喂原图, 更快且不爆显存)
+
+# 单张照片的绝对质量检查: 清晰度、曝光、技术质量只看车窗框内; 只标出"疑似问题", 不会自动删除
+quality:
+  use_tech_model: true       # 技术质量模型(需要 pyiqa torch)
+  tech_metric: topiq_nr      # 无参考技术质量模型(模糊/噪点/雾化), 0~1, 越高越好
+  tech_flag_below: 0.45      # 技术质量低于此值 => 标为疑似问题
+  dark_flag_mean: 35         # 窗内平均亮度(0~255)低于此值 => 严重欠曝
+  bright_flag_clip: 0.25     # 窗内完全死白(亮度>=254, 没有细节)的像素占比高于此值 => 大面积高光溢出; 雪景一般不会触发
+
+selection:
+  keep_per_group: 2          # 每组保留张数
+
+ai:
+  # 哪些组交给 AI 评判(agent 和 judge 都按这个范围): ambiguous=只评判难分的组 / all=所有需要取舍的组
+  # 一步到位模式下 off=不调用 API
+  mode: all
+  ambiguous_margin: 0.15     # 保留线上下两张的本地分差小于此值 => 视为难分
+  min_group_size_for_ai: 4   # 组内张数达到此值 => 也交给 AI
+  review_singles: true       # 单张照片也交给 AI 复核(默认保留, 只挑出有硬伤的)
+  image_long_edge: 1024      # 发给 AI 的缩略图长边(控制费用)
+  requests_per_minute: 9     # AI 请求限速(次/分钟), 0=不限速; Gemini 免费档 10 RPM, 升级付费档后可调大
+  max_consecutive_failures: 10  # 连续多少组调用失败后放弃 AI 仲裁(0=不放弃), 剩余组直接用本地评分
+  provider: gemini        # 默认使用哪个平台, 见下方 providers
+
+  providers:
+    # ---- 三种 type: anthropic / openai_compatible / gemini ----
+    # 模型名每隔几个月就会变, 这里只是 2026-12 时的参考, 以各平台文档为准
+    # API Key 推荐用环境变量(api_key_env); 要直接写 api_key: "sk-..." 的话, 写进 config.local.yaml,
+    # 不要写在本文件里(本文件会随程序一起分发)。config.local.yaml 放在本文件旁边;
+    # 用 pip/uv 装成命令、没有自己的 config.yaml 时, 放在个人配置目录(Windows 是 %APPDATA%\shotpick)
+    anthropic:
+      type: anthropic
+      base_url: https://api.anthropic.com
+      model: claude-opus-5-6
+      api_key_env: ANTHROPIC_API_KEY
+
+    openai:
+      type: openai_compatible
+      base_url: https://api.openai.com/v1
+      model: gpt-6.1-terra
+      api_key_env: OPENAI_API_KEY
+
+    qwen:                    # 阿里云百炼(DashScope) OpenAI 兼容模式
+      type: openai_compatible
+      base_url: https://dashscope.aliyuncs.com/compatible-mode/v1
+      model: qwen3.7-plus
+      api_key_env: DASHSCOPE_API_KEY
+
+    glm:                     # 智谱开放平台
+      type: openai_compatible
+      base_url: https://open.bigmodel.cn/api/paas/v4
+      model: glm-4.6v          # 要选能看图的模型
+      api_key_env: ZHIPU_API_KEY
+
+    moonshot:
+      type: openai_compatible
+      base_url: https://api.moonshot.cn/v1
+      model: kimi-k3.1-pro
+      api_key_env: MOONSHOT_API_KEY
+
+    openrouter:              # 一个 key 可转接多家模型, 改 model 字段即可
+      type: openai_compatible
+      base_url: https://openrouter.ai/api/v1
+      model: google/gemini-helium
+      api_key_env: OPENROUTER_API_KEY
+
+    ollama:                  # 本地推理, 零费用零外传(需本机已拉取视觉模型)
+      type: openai_compatible
+      base_url: http://127.0.0.1:11434/v1
+      model: qwen2.5vl:7b
+      api_key_env: NONE
+
+    gemini:
+      type: gemini
+      base_url: https://generativelanguage.googleapis.com/v1beta
+      # 注意: 免费档配额按模型分别计算!
+      #   gemini-3.5-flash      免费档仅 20 次/天, 选片基本不够用
+      #   gemini-3-flash-preview 免费档 10 RPM / 1500 次/天(推荐)
+      model: gemini-3-flash-preview
+      # api_key 不写在这里: 写进 config.local.yaml(见上), 或设置环境变量 GEMINI_API_KEY
+      api_key_env: GEMINI_API_KEY   # api_key_env 填的是环境变量名(未填 api_key 时才使用)
+
+review:
+  thumb_long_edge: 800       # 审阅页缩略图长边
+  sheet_tile_edge: 768       # 对比拼图中每张照片的长边
+  max_sheet_photos: 9        # 每组最多把本地排名前几张放进拼图交给 AI(超大连拍组只比较前几名)
+  singles_per_sheet: 9       # 单张复核每页拼几张(3x3)
+
+output:
+  action: report             # 一步到位模式的处理方式: report=只出报告 / copy=复制 / move=移动
+                             # (分步流程中由 apply --action 决定, 不看这一项)
+  keep_dir: keep             # 选中照片目录
+  review_dir: review         # 落选照片目录(不会删除任何文件)
+  pair_raw: true             # 自动查找并连带处理同名 RAW(如 RW2)
+  raw_subdirs: ["", "RAW", "raw"]   # 在照片同目录及这些子目录中找 RAW
+  raw_extensions: [.rw2, .arw, .cr2, .cr3, .nef, .dng, .orf, .raf, .pef, .srw]
+  sidecar_extensions: [.xmp, .aae, .dop, .pp3]   # 修图记录(Lightroom/Camera Raw、iPhone、DxO、RawTherapee), 跟着照片一起移动
+
+# 模型权重: 程序旁边(或个人配置目录, Windows 是 %APPDATA%\shotpick)有 models 文件夹时权重都放在里面
+# (方便拷到别的电脑离线使用), 否则用系统默认缓存。
+# 检查/下载: shotpick models (--dir 下载到指定文件夹)
+models:
+  hf_endpoint: ""            # 需要下载权重时用的 Hugging Face 地址; 留空 = 官方 huggingface.co。
+                             # 国内连不上时可以改成镜像 https://hf-mirror.com(第三方维护, 权重文件加载时能执行代码, 自行判断是否信任)

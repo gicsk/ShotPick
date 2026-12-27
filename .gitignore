@@ -1,0 +1,37 @@
+# 本机私有配置(API key)
+config.local.yaml
+*.local.yaml
+
+# 照片和选片结果
+/keep/
+/review/
+cull_report/
+*.[jJ][pP][gG]
+*.[jJ][pP][eE][gG]
+*.[hH][eE][iI][cC]
+*.[rR][wW]2
+*.[nN][eE][fF]
+*.[oO][rR][fF]
+*.[aA][rR][wW]
+*.[cC][rR][23]
+*.[rR][aA][fF]
+*.[dD][nN][gG]
+!/docs/*.jpg
+
+# 本机备份、离线模型权重、旧的启动脚本
+/backup/
+/models/
+/cull.bat
+
+# Python
+__pycache__/
+*.pyc
+*.egg-info/
+/build/
+/dist/
+.venv*/
+.pytest_cache/
+
+# Claude Code 本机设置
+.claude/settings.local.json
+CLAUDE.local.md

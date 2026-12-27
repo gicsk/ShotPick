@@ -1,0 +1,63 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "shotpick"
+dynamic = ["version"]
+description = "Cull a folder of photos: group similar shots, score locally, let an AI pick, confirm in the browser (照片选片)"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+keywords = ["photo", "culling", "raw", "burst", "llm"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Operating System :: OS Independent",
+    "Natural Language :: Chinese (Simplified)",
+    "Topic :: Multimedia :: Graphics",
+]
+requires-python = ">=3.11"
+dependencies = [
+    "numpy",
+    "opencv-python-headless",   # 和 pyiqa 用同一个; 两个 opencv 包同时装会互相覆盖
+    "pillow>=9.1",
+    "imagehash",
+    "pyyaml",
+    "requests",
+]
+
+[project.urls]
+Homepage = "https://github.com/gicsk/ShotPick"
+Issues = "https://github.com/gicsk/ShotPick/issues"
+
+[project.optional-dependencies]
+iqa = ["torch", "torchvision", "pyiqa>=0.1.16"]   # 美学/技术质量模型(不装也能跑, 但排序只看清晰度和曝光)
+heic = ["pillow-heif"]                             # iPhone 的 HEIC 照片
+clip = ["torch", "transformers"]                   # grouping.use_clip(一般不用)
+all = ["shotpick[iqa,heic]"]
+test = ["pytest"]
+
+[project.scripts]
+shotpick = "shotpick:main"
+
+[tool.setuptools.dynamic]
+version = { attr = "shotpick.__version__" }
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.setuptools]
+py-modules = ["shotpick"]
+# 默认配置装进 <环境>/share/shotpick/, 找不到别的配置时使用; config.local.yaml(放 API key)不打包
+data-files = { "share/shotpick" = ["config.yaml"] }
+
+# 用 uv 安装时: Windows/Linux 从 PyTorch 官方源装 CUDA 版 torch(PyPI 上 Windows 版只有 CPU 版, 慢约 5 倍);
+# macOS 照常从 PyPI 装。用 pip 安装时要自己加 --extra-index-url https://download.pytorch.org/whl/cu128
+[tool.uv.sources]
+torch = [{ index = "pytorch-cu128", marker = "sys_platform == 'win32' or sys_platform == 'linux'" }]
+torchvision = [{ index = "pytorch-cu128", marker = "sys_platform == 'win32' or sys_platform == 'linux'" }]
+
+[[tool.uv.index]]
+name = "pytorch-cu128"
+url = "https://download.pytorch.org/whl/cu128"
+explicit = true
