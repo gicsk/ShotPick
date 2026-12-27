@@ -2,20 +2,20 @@
 
 **中文** | [English](#english)
 
-给一个照片文件夹做初筛的命令行工具：
+面向照片文件夹的命令行选片工具，按以下四步完成初筛：
 
-1. 按拍摄时间和画面相似度，把连拍和几乎一样的照片分成一组；
-2. 本地打分（清晰度、曝光、美学）；
-3. 交给 AI 逐组挑选：可以用 Claude Code 等 agent，也可以用多模态 API；这一步可以跳过；
-4. 你在浏览器里最后确认，再移动照片。
+1. 按拍摄时间与画面相似度，将连拍及相似照片自动分组；
+2. 本地计算清晰度、曝光与美学/技术质量评分；
+3. 借助 AI 逐组筛选（支持多模态 API 或 Claude Code 等编程 Agent，此步可选）；
+4. 在浏览器审阅页中最终确认，并执行文件归类。
 
-选中的照片移进 `keep/`，落选的移进 `review/`，**不会删除任何文件**。同名的 RAW 和修图记录（`.xmp`、`.aae` 等）跟着照片一起移动。
+选中的照片移至 `keep/`，其余移至 `review/`，**全程不会删除任何文件**；同名的 RAW 及修图附属文件（`.xmp`、`.aae`、`.dop`、`.pp3`）会自动联动移动。
 
 ![审阅页：相似照片并排，标出本地推荐和 AI 推荐](docs/review.jpg)
 
 ## 安装
 
-需要 Python 3.11 或更高版本。命令名是 `shotpick`。
+需要 Python 3.11 及以上版本，安装后提供 `shotpick` 命令。
 
 ### 已有 Python 环境：可编辑安装
 
@@ -24,21 +24,21 @@ git clone https://github.com/gicsk/ShotPick
 python -m pip install -e "./ShotPick[all]"
 ```
 
-改了源码立刻生效，配置用仓库文件夹里的 `config.yaml`。环境里已经装好依赖的，可以去掉 `[all]`。
+修改源码后立即生效，默认读取仓库根目录下的 `config.yaml`。若当前环境已安装所需依赖，可省略 `[all]`。
 
-### 新电脑：用 uv（推荐）
+### 独立安装：使用 uv（推荐）
 
 ```bash
 uv tool install "shotpick[all] @ git+https://github.com/gicsk/ShotPick"
 ```
 
-uv 会建一个独立环境，在 Windows/Linux 上从 PyTorch 官方源安装 CUDA 版 torch。没有 NVIDIA 显卡的电脑也会装 CUDA 版：能用，程序会自动改用 CPU，只是多下载约 2 GB、多占约 4 GB 磁盘。想省下这些空间，就忽略 `pyproject.toml` 里写死的 CUDA 源：
+`uv` 会自动创建独立环境，并在 Windows / Linux 上从 PyTorch 官方源安装 CUDA 版 PyTorch。若设备无 NVIDIA 显卡，该版本同样可用（运行时自动回退至 CPU），仅会额外下载约 2 GB、多占用约 4 GB 磁盘空间。如需更轻量的 CPU 版本，可忽略 `pyproject.toml` 中指定的 CUDA 源：
 
 ```bash
 uv tool install --no-sources "shotpick[all] @ git+https://github.com/gicsk/ShotPick"
 ```
 
-不用 uv 时，先建一个虚拟环境，再运行：
+如不使用 `uv`，可先创建虚拟环境再通过 `pip` 安装：
 
 ```bash
 pip install "shotpick[all] @ git+https://github.com/gicsk/ShotPick" --extra-index-url https://download.pytorch.org/whl/cu128
@@ -46,81 +46,83 @@ pip install "shotpick[all] @ git+https://github.com/gicsk/ShotPick" --extra-inde
 
 ### 可选组件
 
-| 组件 | 作用 |
+| 组件 | 说明 |
 |---|---|
-| `iqa` | 美学和技术质量模型。不装也能用，但相似组只按清晰度和曝光排序 |
-| `heic` | 读取 iPhone 的 HEIC 照片 |
-| `clip` | CLIP 语义分组（`grouping.use_clip`，一般不用） |
-| `all` | 等于 `iqa` + `heic` |
+| `iqa` | 美学与技术质量评估模型；未安装时仍可运行，相似组仅按清晰度与曝光排序 |
+| `heic` | 支持读取 iPhone 的 HEIC / HEIF 照片 |
+| `clip` | CLIP 语义分组（对应 `grouping.use_clip`，默认关闭） |
+| `all` | 等价于 `iqa` + `heic` |
 
-### 首次使用前下载模型
+### 下载模型权重
+
+首次使用前运行：
 
 ```bash
 shotpick models
 ```
 
-约 660 MB。
+权重总计约 660 MB。
 
-- 国内连不上 Hugging Face 时，可以在 `config.local.yaml` 里把 `models.hf_endpoint` 设成镜像，例如 `https://hf-mirror.com`。镜像由第三方维护，而 pyiqa 的权重文件在加载时能执行代码，请自行判断是否信任。
-- 也可以在能下载的电脑上加 `--dir <文件夹>` 下好，再拷到下面的“个人配置目录”里，命名为 `models`。之后程序直接用这些权重，不再联网。
+- 若无法直接访问 Hugging Face，可在 `config.local.yaml` 中将 `models.hf_endpoint` 设为镜像地址（如 `https://hf-mirror.com`）。镜像由第三方维护，且 `pyiqa` 加载权重时可能执行代码，请自行评估是否信任。
+- 也可在网络通畅的设备上通过 `shotpick models --dir <目录>` 预先下载权重，再将该目录复制至下文“用户配置目录”并命名为 `models`，此后程序将完全离线加载。
 
 ## 用法
 
-| 命令 | 作用 |
+| 命令 | 说明 |
 |---|---|
-| `shotpick analyze <文件夹> --keep 1` | 第 1 步：本地分组评分，每组推荐保留 1 张 |
-| `shotpick judge <文件夹>` | 第 2 步（用 API）：让多模态模型逐组评判，可以中断后续跑 |
-| `shotpick pending <文件夹>` | 第 2 步（用 agent）：列出下一批待评判的组 |
-| `shotpick review <文件夹>` | 第 3 步：在浏览器里确认，点“保存最终决定” |
-| `shotpick apply <文件夹>` | 第 4 步：按最终决定移动照片。`--action report` 只预览，`--action copy` 只复制 |
-| `shotpick undo <文件夹>` | 撤销最近一次 `apply` 的移动，照片和 RAW 都放回原处 |
-| `shotpick models` | 检查和下载模型权重 |
-| `shotpick sample <文件夹>` | 均匀抽 40 张拼成一张图，先看看这个文件夹里有什么 |
+| `shotpick analyze <目录> --keep 1` | 第 1 步：本地分组与评分，每组默认推荐保留 1 张 |
+| `shotpick judge <目录>` | 第 2 步（API）：调用多模态模型逐组评判，支持断点续跑 |
+| `shotpick pending <目录>` | 第 2 步（Agent）：列出下一批待评判分组及结论写入路径 |
+| `shotpick review <目录>` | 第 3 步：启动本地审阅页人工确认，点击“保存最终决定” |
+| `shotpick apply <目录>` | 第 4 步：按最终决定移动照片；`--action report` 仅预览，`--action copy` 仅复制 |
+| `shotpick undo <目录>` | 撤销最近一次 `apply` 移动操作，还原照片及同名 RAW / 附属文件 |
+| `shotpick models` | 检查并下载模型权重 |
+| `shotpick sample <目录>` | 均匀抽取 40 张照片拼成预览图，快速了解目录内容 |
 
-- 不用 AI 时跳过第 2 步，审阅页里就是本地推荐。
-- 文件夹按天分了子文件夹时，加 `--subfolders`，每个子文件夹各自处理。
-- 根目录里没有同名 JPG 的 RAW 会直接参与评选，用 RAW 内嵌的预览图打分。放在 `RAW/` 子文件夹里、又没有对应 JPG 的 RAW 不会动。
-- 每个子命令都可以加 `-h` 查看全部参数。不安装也能直接运行：`python shotpick.py <子命令> ...`。
-- 不写子命令就是一步到位模式，不经人工确认：`shotpick <文件夹> --ai off --action move`。
+- 无需 AI 辅助时可直接跳过第 2 步，审阅页将默认展示本地评分推荐。
+- 若目录按日期划分为一级子文件夹，可附加 `--subfolders` 参数对各子目录独立处理。
+- 位于根目录且无同名 JPG 的 RAW 文件会直接参与评选（基于内嵌预览图评分）；位于 `RAW/` 子目录中且无对应 JPG 的 RAW 文件保持原地不动。
+- 所有子命令均支持 `-h` 查看完整参数；未安装包时也可直接运行 `python shotpick.py <子命令> ...`。
+- 省略子命令即进入单步自动模式（跳过人工审阅）：`shotpick <目录> --ai off --action move`。
 
 ### 审阅页
 
 ![和 AI 理由里提到的组并排对比](docs/compare.jpg)
 
-- 点照片切换保留或落选；点 🔍 放大，几张照片的缩放和平移同步，上方显示快门、光圈、ISO 和焦距。
-- AI 理由里提到的别的组（如“与组 27 重复”）可以点开，和本组放在一起对比。
-- 每次点选都会自动存成草稿。中途退出后重新运行 `review` 会接着用，并能跳到上次看到的那一组。
-- 点“保存最终决定”后本页锁定；用 `apply` 移动照片之前，随时可以重新运行 `review` 再改。已经移动了就先 `undo`。
+- 点击照片即可切换保留或落选；点击 🔍 进入放大对比视图，支持多图同步缩放与平移，顶部显示快门、光圈、ISO 及焦距等拍摄参数。
+- AI 评判理由中提及的其他组（如“与组 27 重复”）会自动生成链接，点击即可与当前组并排对比。
+- 所有改动均自动保存为草稿；中途退出后重新运行 `review` 可恢复上次进度，并快速定位至上次浏览的分组。
+- 点击“保存最终决定”后页面锁定；执行 `apply` 之前可随时重新运行 `review` 修改决定，若已移动则可先通过 `undo` 还原。
 
-| 按键 | 作用（看图层里） |
+| 快捷键 | 说明（放大对比视图） |
 |---|---|
-| 空格 | 鼠标停在照片上时打开看图层；再按关闭（或 Esc） |
-| ← / → | 上一张 / 下一张；并排时是上一组 / 下一组 |
+| 空格 | 悬停于照片上时打开对比视图；再次按下或按 `Esc` 关闭 |
+| ← / → | 上一张 / 下一张；并排模式下切换上一组 / 下一组 |
 | ↑ / ↓ | 上一组 / 下一组 |
-| 1–9 | 切换对应编号的保留或落选 |
-| K | 切换当前照片 |
-| Ctrl+Z | 撤销上一步改动（在审阅页也能用） |
-| Enter | 原图 100% / 适应窗口；滚轮缩放，拖动平移 |
-| C | 单张 / 并排 |
-| R | 只看本组 / 和提到的组对比 |
+| 1–9 | 切换对应编号照片的保留状态 |
+| K | 切换当前照片的保留状态 |
+| Ctrl+Z | 撤销上一步修改（审阅列表页同样有效） |
+| Enter | 原图 100% / 适应窗口切换；支持滚轮缩放与拖拽平移 |
+| C | 单张 / 并排视图切换 |
+| R | 仅看当前组 / 与提及分组并排对比 |
 
-### 用 Claude Code 等 agent 评判
+### 使用 Claude Code 等 Agent 评判
 
-流程写在 `.claude/skills/shotpick/SKILL.md`。在仓库文件夹里打开 Claude Code，说“帮我筛一下 `<文件夹>`”即可。想在任何位置使用，就把 `.claude/skills/shotpick` 文件夹复制到 `~/.claude/skills/`。agent 只写评判结论，不移动照片。
+完整流程定义在 [`.claude/skills/shotpick/SKILL.md`](.claude/skills/shotpick/SKILL.md)。在仓库目录下启动 Claude Code，输入“帮我筛一下 `<目录>`”即可调用；如需在任意目录全局使用，可将 `.claude/skills/shotpick` 复制至 `~/.claude/skills/`。Agent 仅写入评判结论，不会移动任何照片。
 
 ## 配置
 
-程序按下面的顺序找 `config.yaml`，每次运行开头会显示用的是哪一份：
+程序按以下优先级查找 `config.yaml`，并在每次运行开始时输出实际生效的配置路径：
 
-1. `--config` 指定的文件；
-2. 程序旁边的（源码目录或可编辑安装时，就是仓库文件夹）；
-3. 个人配置目录：Windows 是 `%APPDATA%\shotpick\`，macOS 是 `~/Library/Application Support/shotpick/`，Linux 是 `~/.config/shotpick/`；
-4. 随程序安装的默认配置。升级时会被覆盖，要修改请先复制到个人配置目录。
+1. `--config` 指定的路径；
+2. 程序所在目录（源码运行或可编辑安装时即仓库根目录）；
+3. 用户配置目录：Windows 为 `%APPDATA%\shotpick\`，macOS 为 `~/Library/Application Support/shotpick/`，Linux 为 `~/.config/shotpick/`；
+4. 随包安装的默认配置（升级时会被覆盖，如需自定义请先复制到用户配置目录）。
 
-API key 不要写进 `config.yaml`。设置环境变量（如 `GEMINI_API_KEY`），或者写进 `config.local.yaml`：
+请勿将 API Key 写入 `config.yaml`，推荐通过环境变量（如 `GEMINI_API_KEY`）提供，或写入 `config.local.yaml`：
 
-- 源码目录或可编辑安装：和 `config.yaml` 放在一起（已在 `.gitignore` 里）；
-- 用 `uv tool install` 或普通 `pip install` 安装：放在上面的个人配置目录。运行 `judge` 时找不到 key，会提示这个文件的完整路径。
+- 源码运行或可编辑安装：置于 `config.yaml` 同级目录（已加入 `.gitignore`）；
+- 通过 `uv tool install` 或普通 `pip install` 安装：置于上述用户配置目录（运行 `judge` 未检测到 Key 时会提示该文件的完整路径）。
 
 ```yaml
 ai:
@@ -130,40 +132,40 @@ ai:
       api_key: "..."
 ```
 
-内置了 Gemini、Claude、OpenAI、通义千问、智谱、Kimi、OpenRouter 和本机 Ollama 的写法，其它 OpenAI 兼容的接口照着加一项即可。
+已内置 Gemini、Claude、OpenAI、通义千问、智谱、Kimi、OpenRouter 及本地 Ollama 的配置模板，其他 OpenAI 兼容接口可参照格式自行扩展。
 
-## 隐私
+## 隐私说明
 
-- `analyze`、`review`、`apply` 不上传任何东西。审阅页只在本机（`127.0.0.1`）打开，网址里带随机字符，别的网页读不到。
-- 只有 `judge`，以及开着 AI 的一步到位模式，会把照片发给你选的服务商：缩小后的副本（长边 1024 像素；单张复核是九宫格拼图），不含 GPS 等 EXIF，但会附上文件名。
+- `analyze`、`review` 与 `apply` 全程在本地运行，不上传任何数据。审阅页仅监听本机 `127.0.0.1`，且访问路径包含随机令牌，其他网页无法读取。
+- 仅 `judge` 以及启用 AI 的单步自动模式会向所选服务商发送数据，内容为去除 GPS 等 EXIF 信息后的缩放副本（长边 1024 px；单张复核为 3×3 拼图）及对应文件名。
 
 ## 已知局限
 
-- 主要在 Windows + NVIDIA 显卡上开发和使用。macOS、Linux 只跑自动测试；Mac 上模型用 CPU 计算。
-- 实测过的 RAW：尼康 NEF、松下 RW2、奥林巴斯 ORF。佳能 CR3 只能用文件修改时间当拍摄时间，竖拍的预览可能是横的。尼康 Z8、Z9 等机型的 HE/HE* 压缩 NEF 没有实测：它的大预览是 H.265 格式，程序读不了，可能只用得上很小的 JPEG 预览。
-- 不适合整理植物记录照：同一株的花、叶、整株会被当成相似照片，只留一两张。
-- 分组靠感知哈希：同一景物稍微挪动机位就可能分不到一组，都当作单张保留。
+- 主要在 Windows + NVIDIA GPU 环境下开发与实测；macOS 与 Linux 目前仅通过自动化测试验证（macOS 上质量评估模型运行于 CPU）。
+- 已实测的 RAW 格式包括尼康 NEF、松下 RW2 与奥林巴斯 ORF。佳能 CR3 目前回退使用文件修改时间作为拍摄时间，且竖拍预览可能未自动旋转；尼康 Z8 / Z9 等机型的 HE / HE* 压缩 NEF 尚未实测（其大尺寸预览为 H.265 编码，当前无法解码，可能仅能提取小尺寸 JPEG 预览）。
+- 不适用于植物记录照整理：同一植株的花、叶及整体照可能被判定为相似组而过度筛减。
+- 默认基于感知哈希（pHash）分组：同一景物在机位变化较大时可能无法归入同组，会被作为独立单张保留。
 
-## 开发
+## 开发与测试
 
 ```bash
 python -m pip install -e ".[test]"
 python -m pytest
 ```
 
-测试用合成照片，不需要模型、显卡和 API key。截图里的示例照片来自 [scikit-image](https://scikit-image.org)（CC0）。
+测试套件使用合成图像运行，无需下载模型权重、配置 GPU 或提供 API Key。文档截图中的示例照片来自 [scikit-image](https://scikit-image.org)（CC0）。
 
-## 许可
+## 许可协议
 
-本项目的代码用 MIT 许可（见 [`LICENSE`](LICENSE)）。模型和依赖不随项目分发，各有各的许可：
+本项目源代码采用 MIT 许可证（详见 [`LICENSE`](LICENSE)）。模型权重与第三方依赖不随项目分发，各自遵循原有许可协议：
 
-| 组件 | 许可 |
+| 组件 | 许可协议 |
 |---|---|
-| pyiqa（`iqa` 组件，含 TOPIQ 美学和技术质量模型） | **PolyForm Noncommercial 1.0.0，仅限非商业用途**。商用时不要装这个组件，或把 `use_aesthetic_model`、`use_tech_model` 设为 `false` |
+| `pyiqa`（`iqa` 组件，含 TOPIQ 美学与技术质量模型） | **PolyForm Noncommercial 1.0.0（仅限非商业用途）**。商业用途请勿安装该组件，或将 `use_aesthetic_model`、`use_tech_model` 设为 `false` |
 | PyTorch、NumPy、ImageHash | BSD |
 | OpenCV、requests | Apache-2.0 |
 | Pillow | MIT-CMU（HPND） |
-| pillow-heif（`heic` 组件） | BSD-3-Clause，附带的 libheif 是 LGPL-3.0 |
+| `pillow-heif`（`heic` 组件） | BSD-3-Clause（附带的 `libheif` 为 LGPL-3.0） |
 
 ---
 
@@ -171,26 +173,26 @@ python -m pytest
 
 [中文](#shotpick) | **English**
 
-A command-line tool that helps you cull a folder of photos: it groups bursts and near-identical shots, scores them locally (sharpness, exposure, aesthetics), lets an AI pick the best of each group, and leaves the final word to you in a review page in your browser. **It never deletes anything**: kept photos go to `keep/`, the others to `review/`, and matching RAW files and sidecars (`.xmp`, `.aae`, `.dop`, `.pp3`) move along.
+A non-destructive CLI photo culling tool: group bursts and near-duplicates locally, score sharpness, exposure, and aesthetics, optionally delegate selection to a multimodal AI or coding agent, and confirm the final picks side-by-side in your browser. **No files are ever deleted**: kept photos move to `keep/`, the rest to `review/`, and matching RAW files and sidecars (`.xmp`, `.aae`, `.dop`, `.pp3`) move together.
 
-> Note: The CLI output and browser review page are currently in Chinese.
+> Note: CLI output and the browser review interface are currently in Chinese.
 
 ![Review page: similar shots side by side, with local and AI picks](docs/review.jpg)
 
 ```bash
-shotpick analyze <folder> --keep 1    # 1. group and score locally; nothing leaves your computer
-shotpick judge   <folder>             # 2. let a multimodal API judge each group,
-                                      #    or let a coding agent do it (see .claude/skills/shotpick)
-shotpick review  <folder>             # 3. confirm in the browser (side by side, synchronized 100% zoom)
-shotpick apply   <folder>             # 4. move the photos (--action report previews, --action copy copies)
-shotpick undo    <folder>             #    changed your mind: put everything back
+shotpick analyze <folder> --keep 1    # 1. group and score locally; nothing leaves your machine
+shotpick judge   <folder>             # 2. judge each group via a multimodal API,
+                                      #    or delegate to a coding agent (see .claude/skills/shotpick)
+shotpick review  <folder>             # 3. confirm in the browser (side-by-side, synchronized 100% zoom)
+shotpick apply   <folder>             # 4. move files (--action report previews, --action copy copies)
+shotpick undo    <folder>             #    restore files from the latest apply
 ```
 
-- **Install:** Python 3.11+. Run `uv tool install "shotpick[all] @ git+https://github.com/gicsk/ShotPick"`, or clone the repository and run `python -m pip install -e "./ShotPick[all]"` in an existing environment. `uv` installs the CUDA build of PyTorch on Windows and Linux; add `--no-sources` for the smaller CPU build. Then run `shotpick models` to download the model weights (about 660 MB). Optional extras: `iqa` (aesthetic & technical quality models), `heic` (`pillow-heif`), `clip` (CLIP semantic grouping), `all` (`iqa` + `heic`).
-- **Workflow options:** Step 2 is optional (skip it to review local picks directly). Add `--subfolders` to process first-level date subdirectories independently. Use `shotpick sample <folder>` to inspect a 40-photo contact sheet first, or `shotpick pending <folder>` when delegating step 2 to a coding agent such as Claude Code (see [`.claude/skills/shotpick/SKILL.md`](.claude/skills/shotpick/SKILL.md)).
-- **AI providers:** Gemini, Claude, or any OpenAI-compatible API (OpenAI, Qwen, GLM, Kimi, OpenRouter, or a local Ollama). Put your key in an environment variable such as `GEMINI_API_KEY`, or in `config.local.yaml` (next to `config.yaml` in a local/editable install, or in your user config folder: `%APPDATA%\shotpick`, `~/Library/Application Support/shotpick`, `~/.config/shotpick`).
-- **Privacy:** `analyze`, `review`, and `apply` run completely locally (`127.0.0.1` with a random URL token). Only `judge` (and the one-shot mode with AI enabled) uploads anything: downscaled copies (1024 px long edge; 3×3 grids for single-shot review) stripped of EXIF/GPS, together with file names, to the provider you chose.
-- **Review page:** Side-by-side comparison with synchronized 100% zoom and pan, shutter/aperture/ISO/focal length metadata, clickable links to other groups referenced in the AI's reasoning, undo (`Ctrl+Z`), and auto-saved drafts that survive closing the browser.
-- **Formats & limitations:** Supports JPG, PNG, WebP, HEIC (with `pillow-heif`), and folders containing only RAW files (scored from embedded previews). Tested with Nikon NEF, Panasonic RW2, and Olympus ORF (Canon CR3 falls back to file mtime and portrait previews may appear horizontal; Nikon HE/HE* compressed NEF is untested). Not suited for botanical documentation shoots where different parts of the same plant may be grouped as duplicates.
-- **Status & development:** Developed and used on Windows with an NVIDIA GPU; macOS and Linux run the automated tests (`python -m pip install -e ".[test]" && python -m pytest`), and models run on CPU on macOS. Sample photos in the screenshots come from [scikit-image](https://scikit-image.org) (CC0).
-- **License:** MIT for this project (see [`LICENSE`](LICENSE)). Optional scoring models and dependencies carry their own terms — in particular, **`pyiqa` (the `iqa` extra, including TOPIQ models) is licensed under PolyForm Noncommercial 1.0.0 (noncommercial use only)**. Omit `iqa` or disable `use_aesthetic_model` and `use_tech_model` for commercial use. Other dependencies: PyTorch, NumPy, ImageHash (BSD); OpenCV, requests (Apache-2.0); Pillow (MIT-CMU / HPND); `pillow-heif` (BSD-3-Clause; bundled `libheif` is LGPL-3.0).
+- **Installation:** Requires Python 3.11+. Install in an isolated environment with `uv tool install "shotpick[all] @ git+https://github.com/gicsk/ShotPick"`, or clone and run `python -m pip install -e "./ShotPick[all]"` in an existing environment. `uv` installs the CUDA build of PyTorch on Windows and Linux; pass `--no-sources` for the smaller CPU build. Run `shotpick models` once to download model weights (~660 MB). Optional extras: `iqa` (aesthetic & technical quality models), `heic` (`pillow-heif`), `clip` (CLIP semantic grouping), and `all` (`iqa` + `heic`).
+- **Workflow options:** Step 2 is optional—skip it to review local picks directly. Pass `--subfolders` to process first-level date subdirectories independently. Use `shotpick sample <folder>` to generate a 40-photo contact sheet beforehand, or `shotpick pending <folder>` when delegating step 2 to a coding agent such as Claude Code (see [`.claude/skills/shotpick/SKILL.md`](.claude/skills/shotpick/SKILL.md)).
+- **AI providers:** Built-in support for Gemini, Claude, and OpenAI-compatible APIs (OpenAI, Qwen, GLM, Kimi, OpenRouter, or local Ollama). Provide keys via environment variables (e.g., `GEMINI_API_KEY`) or `config.local.yaml` (next to `config.yaml` for local/editable installs, or in the user config directory: `%APPDATA%\shotpick`, `~/Library/Application Support/shotpick`, `~/.config/shotpick`).
+- **Privacy:** `analyze`, `review`, and `apply` run entirely locally (`127.0.0.1` with a random URL token). Only `judge` (and one-shot mode with AI enabled) transmits data: downscaled copies (1024 px long edge; 3×3 grids for single-shot review) stripped of EXIF/GPS metadata, along with file names, sent to the configured provider.
+- **Browser review:** Side-by-side comparison with synchronized 100% zoom and pan, exposure metadata (shutter, aperture, ISO, focal length), clickable cross-references to groups mentioned in AI reasoning, undo (`Ctrl+Z`), and auto-saved drafts that persist across browser restarts.
+- **Formats & limitations:** Supports JPG, PNG, WebP, HEIC (via `pillow-heif`), and RAW-only directories (scored using embedded previews). Tested with Nikon NEF, Panasonic RW2, and Olympus ORF (Canon CR3 falls back to file mtime and portrait previews may appear unrotated; Nikon HE/HE* compressed NEF is untested). Not suited for botanical documentation shoots where different views of the same plant may be grouped together.
+- **Status & development:** Developed and tested in production on Windows with an NVIDIA GPU; macOS and Linux are verified via the automated test suite (`python -m pip install -e ".[test]" && python -m pytest`), with models running on CPU on macOS. Screenshot sample images are from [scikit-image](https://scikit-image.org) (CC0).
+- **License:** MIT for this repository (see [`LICENSE`](LICENSE)). Optional scoring models and third-party dependencies are governed by their own licenses—notably, **`pyiqa` (the `iqa` extra, including TOPIQ models) is licensed under PolyForm Noncommercial 1.0.0 (noncommercial use only)**. Omit `iqa` or disable `use_aesthetic_model` and `use_tech_model` for commercial use. Other dependencies: PyTorch, NumPy, ImageHash (BSD); OpenCV, requests (Apache-2.0); Pillow (MIT-CMU / HPND); `pillow-heif` (BSD-3-Clause; bundled `libheif` is LGPL-3.0).

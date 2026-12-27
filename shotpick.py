@@ -860,7 +860,7 @@ def models_dirs() -> List[Path]:
 def setup_model_env(cfg: dict):
     """必须在导入 torch / pyiqa / open_clip / transformers 之前调用, 它们在导入时读取这些环境变量。
     - 程序旁边有 models 文件夹时, 权重都放在里面(TORCH_HOME / HF_HOME), 便于打包或拷到别的电脑
-    - 需要下载时用 models.hf_endpoint(默认 hf-mirror, 国内可直连)
+    - 需要下载时用 models.hf_endpoint(默认留空即官方 huggingface.co, 可按需配置镜像)
     已经手动设置过的环境变量优先。"""
     for mdir in models_dirs():  # 程序旁边优先, 其次个人配置目录(装成命令后"程序旁边"是 site-packages)
         if mdir.is_dir():
