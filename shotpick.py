@@ -12,7 +12,8 @@ shotpick.py —— 相似照片分组 + 本地评分 + AI 评判 + 人工终审
                把结论写进 cull_report/ai_batches/*.json
        judge : 调用 config.yaml 里配置的多模态 API(Gemini / Claude / OpenAI 兼容 ...)
   3. review   在浏览器里对照本地推荐、AI 推荐和理由, 点选后保存最终决定
-  4. apply    按最终决定把照片分到 keep/ 与 review/, 同名 RAW 一起处理; undo 可以全部放回原处
+  4. apply    按最终决定整理文件夹: 保留的 JPG 留在原处, 它们的 RAW 进 keep/; 落选的 JPG 和 RAW 都进 review/;
+              undo 可以放回原处
 
 一步到位(不经人工审阅, 即原来的用法):
   python shotpick.py D:/Photos/2025-12-30 --keep 1 --action move
@@ -26,7 +27,8 @@ shotpick.py —— 相似照片分组 + 本地评分 + AI 评判 + 人工终审
   不同版本, 单独成组: 不交给 AI, 默认全部保留, 由用户在审阅页决定留哪几张。
 
 安全性:
-  - 只有 apply 和一步到位模式(action=copy/move)会动文件; 选中进 keep/, 落选进 review/, 绝不删除, 移动过的可以用 undo 撤销
+  - 只有 apply 和一步到位模式(action=copy/move)会动照片, 绝不删除照片, 移动过的可以用 undo 撤销
+  - apply 之后改了主意: 重新 review、保存、再 apply 一次, 照片会按新的决定重新归位, 不用先 undo
   - RAW 在照片同目录或 RAW/ 子目录中按同名配对; RAW/ 子目录里没有对应 JPG 的 RAW 原地不动
   - 根目录里没有同名 JPG 的 RAW(只拍了 RAW)直接参与评选, 用 RAW 内嵌的预览图打分, 不需要先转 JPG
 
@@ -54,6 +56,7 @@ shotpick.py —— 相似照片分组 + 本地评分 + AI 评判 + 人工终审
 import argparse
 import base64
 import csv
+import errno
 import io
 import json
 import math
@@ -65,14 +68,14 @@ import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
-from datetime import datetime
+from dataclasses import dataclass, field, replace
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"
 
 try:
     import cv2
@@ -228,6 +231,7 @@ DEFAULT_CONFIG = {
         "review_dir": "review",
         "report_dir": "cull_report",
         "pair_raw": True,            # 是否连带处理同名 RAW
+        "clean_after_apply": True,   # apply 移动照片后, 删掉 cull_report 里的缩略图和拼图(需要时会重新生成)
         "raw_subdirs": ["", "RAW", "raw"],  # 在这些子目录中查找同名 RAW
         "raw_extensions": [".rw2", ".arw", ".cr2", ".cr3", ".nef",
                            ".dng", ".orf", ".raf", ".pef", ".srw"],
@@ -250,6 +254,7 @@ DRAFT_FILE = "review_draft.json"       # 审阅到一半还没保存的选择, �
 MOVES_PREFIX = "moves_"                # 每次 apply --action move 实际移动了哪些文件, undo 用
 SUMMARY_FILE = "summary.md"            # agent 评判完后写的选片说明
 REVIEW_HTML = "review.html"
+FINAL_LABEL = "人工终审"
 
 
 # ---------------------------------------------------------------------------
@@ -386,6 +391,11 @@ def load_config(path: Optional[str], local_dir: Optional[Path] = None) -> dict:
         if not isinstance(data, dict):
             sys.exit(f"配置文件内容不对(应为\"名称: 值\"的形式): {f}")
         _deep_merge(cfg, data)
+    for key in ("keep_dir", "review_dir"):
+        d = Path(str(cfg["output"][key] or ""))
+        if not d.parts or d.anchor or ".." in d.parts:
+            sys.exit(f"配置里的 output.{key} 要写成照片文件夹里的子文件夹名(现在是 {cfg['output'][key]!r}): "
+                     "几个文件夹共用同一个位置时, 同名的照片会互相混淆")
     if local.is_file():
         print(f"      + 本机私有配置: {local}")
     cfg["local_config"] = str(local)
@@ -712,6 +722,26 @@ def load_preview(path: Path, long_edge: int) -> Optional[Image.Image]:
 
 def thumb_name(path: Path) -> str:
     return f"{path.name}.jpg"
+
+
+def ensure_thumbs(groups: List["Group"], rep_dir: Path, rcfg: dict):
+    """apply 之后缩略图会被清掉, 用户也可能自己删了; 再用到时按照片重新生成。"""
+    d = rep_dir / "thumbs"
+    todo = [p.path for g in groups for p in g.photos if p.path.is_file() and not (d / thumb_name(p.path)).is_file()]
+    if not todo:
+        return
+    if len(todo) > 50:
+        print(f"      重新生成 {len(todo)} 张缩略图 ...")
+    d.mkdir(exist_ok=True)
+
+    def make(path: Path):
+        img = load_preview(path, rcfg["thumb_long_edge"])
+        if img is not None:
+            tmp = d / (thumb_name(path) + ".tmp")  # 写完再改名, 中断时不会留下残缺的缩略图
+            img.save(tmp, "JPEG", quality=85)
+            os.replace(tmp, d / thumb_name(path))
+    with ThreadPoolExecutor(4) as pool:
+        list(pool.map(make, todo))
 
 
 def exposure_text(sub) -> str:
@@ -1352,46 +1382,107 @@ def _draw_caption(draw, x: int, y: int, text: str, p: Photo, font):
 def make_singles_sheets(singles: List[Group], rep_dir: Path, rcfg: dict):
     """单张复核页: 每页 3x3, 左上角标组号。写入每个单张组的 g.sheet。"""
     per = rcfg["singles_per_sheet"]
+    for page, start in enumerate(range(0, len(singles), per), 1):
+        chunk = singles[start:start + per]
+        for g in chunk:
+            g.sheet = f"sheets/singles_{page:03d}.jpg"
+        _singles_sheet(chunk, rep_dir, rcfg)
+
+
+def _singles_sheet(chunk: List[Group], rep_dir: Path, rcfg: dict):
+    """画一页单张复核页, 存到这些组共同的 g.sheet。"""
     tile = rcfg["sheet_tile_edge"] * 2 // 3
     cols = 3
     f_num, f_txt = _font(36), _font(22)
-    for page, start in enumerate(range(0, len(singles), per), 1):
-        chunk = singles[start:start + per]
-        imgs = []
-        for g in chunk:
-            try:
-                im = Image.open(rep_dir / "thumbs" / thumb_name(g.photos[0].path)).convert("RGB")
-            except Exception:
-                im = Image.new("RGB", (tile, tile * 3 // 4), (90, 90, 90))
-            im.thumbnail((tile, tile), Image.LANCZOS)
-            imgs.append(im)
-        rows = math.ceil(len(imgs) / cols)
-        pad, label_h = 10, 38
-        cw, ch = tile, max(i.height for i in imgs)
-        sheet = Image.new("RGB", (cols * cw + (cols + 1) * pad,
-                                  rows * (ch + label_h) + (rows + 1) * pad), (24, 24, 24))
-        draw = ImageDraw.Draw(sheet)
-        for idx, (g, im) in enumerate(zip(chunk, imgs)):
-            r, c = divmod(idx, cols)
-            x0, y0 = pad + c * (cw + pad), pad + r * (ch + label_h + pad)
-            ix, iy = x0 + (cw - im.width) // 2, y0 + (ch - im.height) // 2
-            sheet.paste(im, (ix, iy))
-            label = str(g.gid)
-            bw = int(draw.textlength(label, font=f_num)) + 20
-            draw.rectangle([ix, iy, ix + bw, iy + 48], fill=(30, 90, 200))
-            draw.text((ix + 10, iy + 2), label, fill="white", font=f_num)
-            _draw_caption(draw, x0 + 2, y0 + ch + 6, f"组{g.gid} {g.photos[0].path.stem}",
-                          g.photos[0], f_txt)
-        out = rep_dir / "sheets" / f"singles_{page:03d}.jpg"
-        sheet.save(out, "JPEG", quality=88)
-        for g in chunk:
-            g.sheet = f"sheets/{out.name}"
+    imgs = []
+    for g in chunk:
+        try:
+            im = Image.open(rep_dir / "thumbs" / thumb_name(g.photos[0].path)).convert("RGB")
+        except Exception:
+            im = Image.new("RGB", (tile, tile * 3 // 4), (90, 90, 90))
+        im.thumbnail((tile, tile), Image.LANCZOS)
+        imgs.append(im)
+    rows = math.ceil(len(imgs) / cols)
+    pad, label_h = 10, 38
+    cw, ch = tile, max(i.height for i in imgs)
+    sheet = Image.new("RGB", (cols * cw + (cols + 1) * pad,
+                              rows * (ch + label_h) + (rows + 1) * pad), (24, 24, 24))
+    draw = ImageDraw.Draw(sheet)
+    for idx, (g, im) in enumerate(zip(chunk, imgs)):
+        r, c = divmod(idx, cols)
+        x0, y0 = pad + c * (cw + pad), pad + r * (ch + label_h + pad)
+        ix, iy = x0 + (cw - im.width) // 2, y0 + (ch - im.height) // 2
+        sheet.paste(im, (ix, iy))
+        label = str(g.gid)
+        bw = int(draw.textlength(label, font=f_num)) + 20
+        draw.rectangle([ix, iy, ix + bw, iy + 48], fill=(30, 90, 200))
+        draw.text((ix + 10, iy + 2), label, fill="white", font=f_num)
+        _draw_caption(draw, x0 + 2, y0 + ch + 6, f"组{g.gid} {g.photos[0].path.stem}",
+                      g.photos[0], f_txt)
+    sheet.save(rep_dir / chunk[0].sheet, "JPEG", quality=88)
+
+
+def present(g: Group) -> Group:
+    """只含照片还在的部分(用户可能删掉了 review/ 或其中几张)。组内编号不变。"""
+    return replace(g, photos=[p for p in g.photos if p.path.exists()])
+
+
+def to_judge(groups: List[Group], keep_n: int) -> List[Group]:
+    """需要评判、而且还有得挑的组。照片删掉一些以后, 剩下的不超过保留张数就不用再评判了。"""
+    out = []
+    for g in groups:
+        left = present(g)
+        if g.needs_judgment and left.photos and (len(left.photos) == len(g.photos) or len(left.photos) > keep_n):
+            out.append(left)
+    return out
+
+
+def ensure_sheets(todo: List[Group], groups: List[Group], rep_dir: Path, rcfg: dict):
+    """评判要用的拼图被清掉时重新生成。groups: 全部的组, 单张复核页要按原来的页拼。"""
+    for name in sorted({g.sheet for g in todo if g.sheet and not (rep_dir / g.sheet).is_file()}):
+        page = [g for g in groups if g.sheet == name]
+        ensure_thumbs(page, rep_dir, rcfg)
+        (rep_dir / "sheets").mkdir(exist_ok=True)
+        if page[0].single:
+            _singles_sheet(page, rep_dir, rcfg)
+        else:
+            make_sheet(present(page[0]), rep_dir, rcfg)
+
+
+def rmdir_if_empty(d: Path):
+    """删掉空文件夹; 不空、不存在或删不掉时不管它。"""
+    try:
+        if not any(d.iterdir()):
+            if sys.platform == "win32":
+                os.chmod(d, 0o777)  # OneDrive 里的文件夹带只读属性, 不去掉就删不了
+            d.rmdir()
+    except OSError:
+        pass
+
+
+def clean_report_images(rep_dir: Path):
+    """删掉缩略图、拼图和审阅页(都能重新生成, 占 cull_report 的绝大部分); 结论、决定和移动记录都留着。"""
+    files = [f for sub in ("thumbs", "sheets") if (rep_dir / sub).is_dir()
+             for f in (rep_dir / sub).iterdir() if f.suffix.lower() in (".jpg", ".tmp")]
+    size = 0
+    for f in files + [rep_dir / REVIEW_HTML]:
+        try:
+            n = f.stat().st_size
+            f.unlink()
+            size += n
+        except OSError:  # 没有这个文件, 或正被 OneDrive 等占用
+            pass
+    for sub in ("thumbs", "sheets"):
+        rmdir_if_empty(rep_dir / sub)
+    if size:
+        print(f"      已清理 {rep_dir.name} 里的缩略图和拼图({size / 1e6:.0f} MB); 以后再 review 会自动重新生成")
 
 
 def archive_previous(rep_dir: Path):
     """重新分析后组号会变, 旧的 AI/最终决定不再适用, 移到归档目录(不删除)。"""
-    arc = _archive(rep_dir, (AI_FILE, FINAL_FILE, DRAFT_FILE, BATCH_DIR, SUMMARY_FILE))
-    if arc:
+    names = (AI_FILE, FINAL_FILE, DRAFT_FILE, BATCH_DIR, SUMMARY_FILE)
+    if any((rep_dir / n).exists() for n in names):
+        arc = _archive(rep_dir, names + (MANIFEST,))  # 结论里的组号要对着当时的 manifest 才看得懂
         print(f"      旧的 AI 结论 / 最终决定已移到 {arc.name}/ (重新分析后需要重新评判)")
 
 
@@ -1445,7 +1536,47 @@ def save_manifest(root: Path, rep_dir: Path, groups: List[Group], keep_n: int,
     return data
 
 
-def load_manifest(root: Path, rep_dir: Path) -> Tuple[dict, List[Group]]:
+def photo_dirs(root: Path, ocfg: dict) -> List[Path]:
+    """照片可能在的文件夹: 原处, 以及 apply 之后的 keep/ 和 review/。"""
+    return [root, root / ocfg["keep_dir"], root / ocfg["review_dir"]]
+
+
+def _moves_logs(rep_dir: Path) -> List[Path]:
+    """还没撤销的移动记录, 从早到晚。"""
+    return sorted(rep_dir.glob(f"{MOVES_PREFIX}*.json")) if rep_dir.is_dir() else []
+
+
+def _photo_finder(root: Path, rep_dir: Path, ocfg: dict):
+    """返回"文件名 -> 照片现在的位置"的函数; 都找不到时返回原处。"""
+    _, keep_dir, review_dir = photo_dirs(root, ocfg)
+    logs = _moves_logs(rep_dir)
+    moved = {new.lower() for log in logs for item in (_read_json(log) or {}).get("moves") or [] for _, new in item}
+
+    def find(name: str) -> Path:
+        if is_raw(Path(name), ocfg):
+            places = [root, keep_dir, review_dir]
+        else:  # 现在的版本不往 keep/ 放成片: 那里的同名 JPG 要么是旧版本放的(有记录), 要么是用户从 RAW 导出的, 不能认错
+            old = not logs or (keep_dir / name).relative_to(root).as_posix().lower() in moved
+            places = [root, review_dir] + ([keep_dir] if old else [])
+        return next((d / name for d in places if (d / name).is_file()), root / name)
+    return find
+
+
+def applied(root: Path, rep_dir: Path, ocfg: dict) -> bool:
+    """这次分析的结果是不是已经用 apply 移动过照片(而且没有撤销)。"""
+    data = _read_json(rep_dir / MANIFEST)
+    if not data:
+        return False
+    since = re.sub(r"[-:]", "", data["created"]).replace("T", "_")
+    if any(log.stem[len(MOVES_PREFIX):] >= since for log in _moves_logs(rep_dir)):
+        return True
+    find = _photo_finder(root, rep_dir, ocfg)  # 0.2.0 以前没有移动记录
+    return any(find(pd["file"]).parent != root for gd in data["groups"] for pd in gd["photos"])
+
+
+def load_manifest(root: Path, rep_dir: Path, ocfg: Optional[dict] = None) -> Tuple[dict, List[Group]]:
+    """读取分析结果。照片的 path 指向它现在的位置(原处、keep/ 或 review/); 都找不到时指向原处。"""
+    find = _photo_finder(root, rep_dir, ocfg or DEFAULT_CONFIG["output"])
     data = _read_json(rep_dir / MANIFEST)
     if not data:
         sys.exit(f"未找到 {rep_dir / MANIFEST}\n请先运行: {self_cmd()} analyze \"{root}\"")
@@ -1453,7 +1584,7 @@ def load_manifest(root: Path, rep_dir: Path) -> Tuple[dict, List[Group]]:
     for gd in data["groups"]:
         photos = []
         for pd in gd["photos"]:
-            p = Photo(path=root / pd["file"],
+            p = Photo(path=find(pd["file"]),
                       dt=datetime.strptime(pd["time"], "%Y-%m-%d %H:%M:%S"))
             p.sharpness = pd["sharpness"]
             p.exposure_penalty = pd["exposure_penalty"]
@@ -1490,7 +1621,23 @@ def no_photos_exit(root: Path, cfg: dict, cmd: str = "analyze"):
                  f"  要逐个分析它们(各自生成 cull_report), 加 --subfolders:\n"
                  f"    {self_cmd()} {cmd} \"{root}\" --subfolders")
     sys.exit(f"目录中未找到 JPG/PNG/HEIC/RAW 照片: {root}\n"
-             f"(如果已经执行过 apply, 照片在 keep/ 和 review/ 里; cull_report 未做任何改动)")
+             f"(如果已经执行过 apply, RAW 在 keep/ 和 review/ 里; 要重新选就先把它们移回来。cull_report 未做任何改动)")
+
+
+def skip_applied(root: Path, rep_dir: Path, cfg: dict, args) -> bool:
+    """已经 apply 过的文件夹不重新分析, 否则选好的结果会作废, 还要重新评判一遍。--subfolders 时跳过它; 单独运行时退出。"""
+    ocfg = cfg["output"]
+    if getattr(args, "redo", False) or not applied(root, rep_dir, ocfg):
+        return False
+    known = {pd["file"].lower() for gd in _read_json(rep_dir / MANIFEST)["groups"] for pd in gd["photos"]}
+    new = [p for p in list_photos(root, ocfg) if p.name.lower() not in known]
+    text = ("这个文件夹已经 apply 过, 没有重新分析。想改主意就直接运行 review"
+            + (f"\n  根目录里有 {len(new)} 张没分析过的照片: {describe_files(new)}" if new else "")
+            + "\n  确实要把根目录里的照片重新分析一遍, 就加 --redo(旧的结论和决定会移到归档文件夹)")
+    if not getattr(args, "in_batch", False):
+        sys.exit(text)
+    print("      " + text)
+    return True
 
 
 def group_photos(photos: List[Photo], cfg: dict, judge_mode: str) -> List[Group]:
@@ -1811,8 +1958,10 @@ def judge_with_api(groups: List[Group], cfg: dict, provider_override: Optional[s
     decided, problems = load_ai_decisions(rep_dir, groups)
     for m in problems:
         print(f"  ! AI 结论文件问题: {m}")
-    todo = [g for g in groups if g.needs_judgment and (redo or g.gid not in decided)]
-    skipped = sum(1 for g in groups if g.needs_judgment) - len(todo)
+    need = to_judge(groups, keep_n)
+    todo = [g for g in need if redo or g.gid not in decided]
+    skipped = len(need) - len(todo)
+    ensure_sheets([g for g in todo if g.single], groups, rep_dir, cfg["review"])
 
     # 任务: 相似组每组一次请求; 单张复核每页(拼图)一次请求
     max_photos = cfg["review"]["max_sheet_photos"]
@@ -2011,7 +2160,7 @@ main{padding:14px 16px 60px;max-width:1500px;margin:0 auto}
   <button id="useAi" title="有 AI 结论的组用 AI 推荐, 其余用本地推荐">全部采用 AI 推荐</button>
   <button id="useLocal">全部采用本地推荐</button>
   <button id="undo" title="撤销上一步改动 (Ctrl+Z)" disabled>撤销</button>
-  <button id="save" class="primary" title="保存后本页锁定, 命令行里的 review 结束。用 apply 移动照片之前, 随时可以重新运行 review 再改">保存最终决定</button>
+  <button id="save" class="primary" title="保存后本页锁定, 命令行里的 review 结束。之后随时可以重新运行 review 再改; 已经 apply 过的, 改完再运行一次 apply">保存最终决定</button>
   <span id="msg"></span>
   <button id="resume" hidden></button>
   <div id="stats"></div>
@@ -2320,21 +2469,23 @@ main{padding:14px 16px 60px;max-width:1500px;margin:0 auto}
   let hovered = null;
 
   function fullUrl(p) {
-    if (/\.(jpe?g|png|webp)$/i.test(p.file)) return enc(D.orig_prefix + '/' + p.file);
-    return HTTP ? D.orig_prefix + '/__preview__?f=' + encodeURIComponent(p.file) : null;  // RAW: 由本地服务取内嵌的全尺寸预览
+    if (/\.(jpe?g|png|webp)$/i.test(p.file)) return enc(D.orig_prefix + '/' + p.at);
+    return HTTP ? D.orig_prefix + '/__preview__?f=' + encodeURIComponent(p.at) : null;  // RAW: 由本地服务取内嵌的全尺寸预览
   }
   const curGroup = () => V.groups[V.gi];
   const defaultMode = g => (g.photos.length >= 2 && g.photos.length <= 4 ? 'compare' : 'single');
   const dpr = () => window.devicePixelRatio || 1;
   const refsOn = g => V.refs && refIds(g).length > 0;
   const shownItems = () => (V.mode === 'compare' ? V.items : [V.items[V.pi]]);
-  function resetZoom() { V.m = 1; V.cx = 0.5; V.cy = 0.5; }
+  function resetZoom() { V.m = 1; V.cx = 0.5; V.cy = 0.5; V.hundred = false; }
 
   function enter(gi, p, mode) {  // p: 先看哪一张; mode 省略时自动选
     V.gi = gi;
     const g = curGroup();
     noteLast(g);
-    V.items = g.photos.map(q => ({ g: g, p: q })).concat(refsOn(g) ? refItems(g) : []);
+    const top = Math.max(...g.photos.map(q => q.label));  // 本组照片用组内编号(和理由里的"2 号"一致), 别的组的接着往下排
+    V.items = g.photos.map(q => ({ g: g, p: q, no: q.label }))
+      .concat(refsOn(g) ? refItems(g).map((x, i) => ({ g: x.g, p: x.p, no: top + 1 + i })) : []);
     V.pi = Math.max(0, V.items.findIndex(x => x.p === p));
     V.mode = refsOn(g) ? 'compare' : (mode || V.pref || defaultMode(g));
     showViewer();
@@ -2432,7 +2583,7 @@ main{padding:14px 16px 60px;max-width:1500px;margin:0 auto}
     tags.append(...groupTags(curGroup()));
     for (const pn of V.panes) {
       const g = pn.g, p = pn.p, kept = state[String(g.gid)].has(p.file), cap = pn.cap, ai = aiSet(g);
-      const no = V.items.findIndex(x => x.p === p) + 1;  // 本组照片的序号就是组内编号, 别的组的接着往下排
+      const no = V.items.find(x => x.p === p).no;
       pn.el.classList.toggle('keep', kept);
       cap.textContent = '';
       cap.append(el('span', 'b n', String(no)));
@@ -2484,7 +2635,9 @@ main{padding:14px 16px 60px;max-width:1500px;margin:0 auto}
       if (V.panes.indexOf(pn) < 0) return;
       pn.nw = im.naturalWidth; pn.nh = im.naturalHeight; pn.hasFull = true;
       pn.img.replaceWith(im); pn.img = im;
-      layoutPane(pn);
+      if (V.hundred && !pn.p.ow) {  // RAW 的尺寸要加载后才知道, 之前的"100%"是估计的
+        V.hundred = false; V.m = target100(pn); clampCenter(pn); layoutAll();
+      } else layoutPane(pn);
     };
     im.onerror = () => {
       pn.el.classList.remove('loading');
@@ -2543,13 +2696,14 @@ main{padding:14px 16px 60px;max-width:1500px;margin:0 auto}
         window.removeEventListener('mouseup', up);
         if (d.moved) return;
         if (V.m > 1.001) { resetZoom(); layoutAll(); }
-        else zoomAt(pn, ev.clientX - r.left, ev.clientY - r.top, target100(pn));
+        else { zoomAt(pn, ev.clientX - r.left, ev.clientY - r.top, target100(pn)); V.hundred = !pn.hasFull; }
       };
       window.addEventListener('mousemove', move);
       window.addEventListener('mouseup', up);
     });
     st.addEventListener('wheel', e => {
       e.preventDefault();
+      V.hundred = false;
       const r = st.getBoundingClientRect();
       zoomAt(pn, e.clientX - r.left, e.clientY - r.top, V.m * (e.deltaY < 0 ? 1.25 : 0.8));
     }, { passive: false });
@@ -2575,7 +2729,7 @@ main{padding:14px 16px 60px;max-width:1500px;margin:0 auto}
   function toggle100() {
     const pn = V.panes.find(x => x.p === V.items[V.pi].p) || V.panes[0];
     if (V.m > 1.001) { resetZoom(); layoutAll(); }
-    else zoomAt(pn, pn.stage.clientWidth / 2, pn.stage.clientHeight / 2, target100(pn));
+    else { zoomAt(pn, pn.stage.clientWidth / 2, pn.stage.clientHeight / 2, target100(pn)); V.hundred = !pn.hasFull; }
   }
 
   function switchMode() {
@@ -2631,7 +2785,7 @@ main{padding:14px 16px 60px;max-width:1500px;margin:0 auto}
     else if (k === 'r' || k === 'R') toggleRefs();
     else if (k === 'k' || k === 'K') toggle(V.items[V.pi].g, V.items[V.pi].p);
     else if (/^[1-9]$/.test(k)) {
-      const x = V.items[Number(k) - 1];
+      const x = V.items.find(y => y.no === Number(k));
       if (!x) return;
       toggle(x.g, x.p);
     } else return;
@@ -2735,17 +2889,35 @@ def split_reason(text: str, gid: int, known) -> Tuple[list, List[int]]:
     return [p for p in parts + [text[pos:]] if p], [k for k in dict.fromkeys(refs) if k in known and k != gid]
 
 
+def surviving(picks, g: Group, review_dir: Path) -> List[str]:
+    """推荐保留的照片里还在的那些。推荐的都已经删掉时按现在的位置算(不在 review/ 里的就是留着的),
+    不能因为推荐的没了就建议把用户留下的也删掉。"""
+    here = [p for p in g.photos if p.path.exists()]
+    left = [p.path.name for p in here if p.path.name in picks]
+    return left if left or not picks else [p.path.name for p in here if p.path.parent != review_dir]
+
+
 def write_review_html(root: Path, rep_dir: Path, manifest: dict, groups: List[Group],
-                      readonly: bool = False) -> Path:
+                      readonly: bool = False, ocfg: Optional[dict] = None) -> Path:
     ai, problems = load_ai_decisions(rep_dir, groups)
     for m in problems:
         print(f"  ! AI 结论文件问题: {m}")
-    fd, dd = _read_json(rep_dir / FINAL_FILE), _read_json(rep_dir / DRAFT_FILE)
-    final = fd["keep"] if _belongs(fd, manifest) else None
-    draft = dd["keep"] if _belongs(dd, manifest) and not readonly else None
-    last = dd.get("last") if draft is not None else None  # 上次看到哪一组
+    review_dir = photo_dirs(root, ocfg or DEFAULT_CONFIG["output"])[2]
     keep_n = manifest["keep_per_group"]
-    known = {g.gid for g in groups}
+    ai_keep = {g.gid: surviving(ai[g.gid]["keep"], g, review_dir) for g in groups if g.gid in ai}
+    local = {g.gid: surviving([p.path.name for p in g.photos if is_local_keep(p, keep_n)], g, review_dir) for g in groups}
+    groups = [left for g in groups if (left := present(g)).photos]  # 已经删掉的照片不再显示
+    names = {g.gid: {p.path.name for p in g.photos} for g in groups}
+
+    def saved_keep(d) -> Optional[dict]:
+        if not _belongs(d, manifest):
+            return None
+        return {str(k): [n for n in d["keep"][str(k)] if n in here] for k, here in names.items() if str(k) in d["keep"]}
+
+    dd = _read_json(rep_dir / DRAFT_FILE)
+    final = saved_keep(_read_json(rep_dir / FINAL_FILE))
+    draft = saved_keep(dd) if not readonly else None
+    last = dd.get("last") if draft is not None else None  # 上次看到哪一组
 
     def info(p: Photo) -> dict:
         # 缩略图尺寸用于预先排版; 原图尺寸用于"放大到 100%"。RAW 的大图尺寸要等加载后才知道。
@@ -2762,8 +2934,9 @@ def write_review_html(root: Path, rep_dir: Path, manifest: dict, groups: List[Gr
         d = ai.get(gid)
         if not d:
             return None
-        parts, refs = split_reason(d["reason"], gid, known)
-        return {"keep": d["keep"], "reason": d["reason"], "source": d["source"], "parts": parts, "refs": refs}
+        parts, refs = split_reason(d["reason"], gid, names)
+        return {"keep": ai_keep[gid], "reason": d["reason"], "source": d["source"],
+                "parts": parts, "refs": refs}
 
     data = {
         "root": manifest["root"],
@@ -2771,7 +2944,7 @@ def write_review_html(root: Path, rep_dir: Path, manifest: dict, groups: List[Gr
         "readonly": readonly,
         "final": final,
         "draft": draft,
-        "last": last if last in known else None,
+        "last": last if last in names else None,
         "orig_prefix": Path(os.path.relpath(root, rep_dir)).as_posix(),
         "groups": [{
             "gid": g.gid,
@@ -2782,6 +2955,7 @@ def write_review_html(root: Path, rep_dir: Path, manifest: dict, groups: List[Gr
             "ai": ai_data(g.gid),
             "photos": [{
                 "file": p.path.name,
+                "at": p.path.relative_to(root).as_posix(),
                 "label": p.local_rank,
                 "near": p.near,
                 "thumb": f"thumbs/{thumb_name(p.path)}",
@@ -2793,7 +2967,7 @@ def write_review_html(root: Path, rep_dir: Path, manifest: dict, groups: List[Gr
                 "tech": None if p.tech_quality is None else round(p.tech_quality, 2),
                 "flags": p.flags,
                 "score": round(p.local_score, 2),
-                "local_keep": is_local_keep(p, keep_n),
+                "local_keep": p.path.name in local[g.gid],
             } for p in g.ranked()],
         } for g in groups],
     }
@@ -2804,7 +2978,7 @@ def write_review_html(root: Path, rep_dir: Path, manifest: dict, groups: List[Gr
 
 
 def serve_review(root: Path, rep_dir: Path, manifest: dict, open_browser: bool, port: int,
-                 next_hint: bool = True) -> bool:
+                 next_hint: bool = True, ocfg: Optional[dict] = None) -> bool:
     """在 127.0.0.1 上临时开一个只读照片目录的小服务器, 审阅页点"保存"即写入 final_decisions.json。
     返回是否已保存(Ctrl+C 放弃时为 False)。
     网址里带一段随机字符, 不知道它的网页和程序读不到照片, 也不能保存; 同时避免浏览器把上一个文件夹里
@@ -2819,6 +2993,7 @@ def serve_review(root: Path, rep_dir: Path, manifest: dict, open_browser: bool, 
 
     saved = threading.Event()
     final_path, draft_path = rep_dir / FINAL_FILE, rep_dir / DRAFT_FILE
+    dirs = photo_dirs(root, ocfg or DEFAULT_CONFIG["output"])
     write_lock = threading.Lock()
     prefix = "/" + secrets.token_urlsafe(9)
     previews: "OrderedDict[str, bytes]" = OrderedDict()  # 最近生成的 RAW 大图, 来回翻看时不必重新解码
@@ -2866,10 +3041,10 @@ def serve_review(root: Path, rep_dir: Path, manifest: dict, open_browser: bool, 
             self.send_error(404)
 
         def send_raw_preview(self):
-            """浏览器显示不了 RAW, 实时取出内嵌的全尺寸预览并按方向转正后返回。只接受照片根目录下的文件名。"""
+            """浏览器显示不了 RAW, 实时取出内嵌的全尺寸预览并按方向转正后返回。只接受照片文件夹和 keep/ review/ 里的文件。"""
             name = parse_qs(urlparse(self.path).query).get("f", [""])[0]
-            src = root / name
-            if not name or Path(name).name != name or not src.is_file():
+            src = Path(os.path.normpath(root / name))
+            if src.parent not in dirs or not src.is_file():
                 self.send_error(404)
                 return
             with previews_lock:
@@ -2908,6 +3083,9 @@ def serve_review(root: Path, rep_dir: Path, manifest: dict, open_browser: bool, 
                     raise ValueError("数据与当前分析结果不匹配, 请刷新页面")
                 with write_lock:
                     if final:
+                        old = _read_json(final_path)
+                        if _belongs(old, manifest):  # 照片都已删掉的组不在页面上, 保留以前的决定
+                            data["keep"] = {**old["keep"], **data["keep"]}
                         _write_json(final_path, data)
                         draft_path.unlink(missing_ok=True)
                     elif not saved.is_set():
@@ -2967,87 +3145,167 @@ def _dir_id(d: Path) -> Optional[tuple]:
         return None
 
 
-def find_companions(photo: Photo, ocfg: dict, cache: Optional[dict] = None) -> List[Path]:
+def find_companions(photo: Photo, root: Path, ocfg: dict, cache: Optional[dict] = None) -> List[Path]:
     """跟着照片一起处理的文件: 同名 RAW, 以及照片或 RAW 的修图记录(IMG_1.xmp、IMG_1.JPG.xmp、IMG_1.RW2.xmp)。
+    先找原处(根目录和 RAW/), 再找 keep/ 和 review/(以前 apply 过), 照片自己所在的优先; 前面已找到同名 RAW 时不管后面的,
+    那是 copy 出来的副本, 或者碰巧同号的另一张。
     按实际目录列表做大小写无关匹配, 避免 Windows 上 .rw2/.RW2 命中同一文件两次。
     cache: 同一次处理中共用的目录索引; 每个目录只列一次, 否则几千张照片时要把目录重复列几千遍。"""
     cache = {} if cache is None else cache
     stem, name = photo.path.stem.lower(), photo.path.name.lower()
     raws, sidecars = _ext_set(ocfg, "raw_extensions"), _ext_set(ocfg, "sidecar_extensions")
-    with_raw = ocfg["pair_raw"]  # 关掉时 RAW 和 RAW 自己的修图记录(IMG_1.RW2.xmp)都留在原处
     out: List[Path] = []
     seen_dirs = set()
-    for sub in ocfg["raw_subdirs"]:
-        d = photo.path.parent / sub if sub else photo.path.parent
-        dkey = cache.get(str(d), 0)
-        if dkey == 0:
-            dkey = _dir_id(d)
-            cache[str(d)] = dkey
-        if dkey is None or dkey in seen_dirs:
-            continue
-        seen_dirs.add(dkey)
-        if dkey not in cache:
-            index: Dict[str, List[Tuple[Path, str]]] = {}  # 主文件名 -> [(文件, 它专属的照片文件名; 空=同名即可)]
-            with os.scandir(d) as it:
-                for e in it:
-                    base, ext = os.path.splitext(e.name.lower())
-                    if not (ext in raws and with_raw or ext in sidecars) or not e.is_file():
+    bases = photo_dirs(root, ocfg)
+    for base in bases[:1] + sorted(bases[1:], key=lambda d: d not in photo.path.parents):
+        found = {f.name.lower() for f in out} | (set() if base in photo.path.parents else {name})
+        for sub in ["", *ocfg["raw_subdirs"]]:
+            d = base / sub if sub else base
+            dkey = cache.get(str(d), 0)
+            if dkey == 0:
+                dkey = _dir_id(d)
+                cache[str(d)] = dkey
+            if dkey is None or dkey in seen_dirs:
+                continue
+            seen_dirs.add(dkey)
+            if dkey not in cache:
+                index: Dict[str, List[Tuple[Path, str]]] = {}  # 主文件名 -> [(文件, 它专属的照片文件名; 空=同名即可)]
+                with os.scandir(d) as it:
+                    for e in it:
+                        stem_, ext = os.path.splitext(e.name.lower())
+                        if ext not in raws and ext not in sidecars or not e.is_file():
+                            continue
+                        owner = ""
+                        if ext in sidecars:
+                            inner, inner_ext = os.path.splitext(stem_)
+                            if inner_ext in raws:  # 不处理 RAW 时, 只有"照片本身就是这个 RAW"才带上它
+                                stem_, owner = inner, "" if ocfg["pair_raw"] else stem_
+                            elif inner_ext in JPEG_EXTS | HEIF_EXTS:
+                                stem_, owner = inner, stem_
+                        index.setdefault(stem_, []).append((Path(e.path), owner))
+                for hits in index.values():
+                    hits.sort(key=lambda x: x[0].suffix.lower() not in raws)  # RAW 排在修图记录前面
+                cache[dkey] = index
+            for f, owner in cache[dkey].get(stem, []):
+                if f == photo.path or owner not in ("", name):  # 只有 RAW 的照片本身就是 RAW, 不能把自己再配对一次
+                    continue
+                if f.name.lower() in found:  # 同名的修图记录, 只有和要处理的 RAW 放在一起的才算
+                    if is_raw(f, ocfg) or f.parent not in {x.parent for x in [*out, photo.path] if is_raw(x, ocfg)}:
                         continue
-                    owner = ""
-                    if ext in sidecars:
-                        inner, inner_ext = os.path.splitext(base)
-                        if inner_ext in raws:
-                            if not with_raw and base != name:
-                                continue
-                            base = inner
-                        elif inner_ext in JPEG_EXTS | HEIF_EXTS:
-                            base, owner = inner, base
-                    index.setdefault(base, []).append((Path(e.path), owner))
-            cache[dkey] = index
-        # 只有 RAW 的照片本身就是 RAW, 不能把自己再配对一次
-        out += [f for f, owner in cache[dkey].get(stem, []) if f != photo.path and owner in ("", name)]
+                out.append(f)
+    if not ocfg["pair_raw"]:  # RAW 和 RAW 的修图记录(有 RAW 时 IMG_1.xmp 是 RAW 的)都留在原处
+        has_raw = any(is_raw(f, ocfg) for f in out) and not is_raw(photo.path, ocfg)
+        out = [f for f in out if not is_raw(f, ocfg) and not (has_raw and f.stem.lower() == stem)]
     return out
 
 
-def apply_actions(groups: List[Group], root: Path, ocfg: dict, action: str, stay: frozenset = frozenset()):
-    """stay: 保留下来但不移动的照片(只有以前的植物模式分析的文件夹用到)。"""
-    present = [p for g in groups for p in g.photos if p.path.exists()]
-    missing = sum(len(g.photos) for g in groups) - len(present)
-    if missing:
-        print(f"  ! {missing} 张照片已不在原位置(可能已经处理过), 将跳过")
+def plan_moves(groups: List[Group], root: Path, ocfg: dict, action: str,
+               whole: frozenset = frozenset(), stay: frozenset = frozenset()) -> List[List[Tuple[Path, Path]]]:
+    """要让文件夹变成最终决定的样子, 每张照片需要移动(复制)哪些文件: [[(现在的位置, 目标位置), ...], ...]。
+    保留的: JPG 等成片留在原处(在 keep/ review/ 里的放回根目录), RAW 和 RAW 的修图记录进 keep/。
+    落选的: 全部直接放进 review/。已经在目标位置的不列出。
+    版本组里只要有一张保留, 原图的 RAW 就还有用, 进 keep/, 不跟着落选的原图走。
+    复制时、以及 whole 里的照片, 保留的成片也放进 keep/; stay 里的照片连 RAW 也留在原处。"""
     cache: dict = {}
-    claimed = {p.path for g in groups for p in g.photos}  # 参与评选的照片和已经分给某张照片的文件, 不再当附带文件
+    root_dir, keep_dir, review_dir = photo_dirs(root, ocfg)
+    raw_names = [s for s in ocfg["raw_subdirs"] if s] or ["RAW"]
+    claimed = {p.path for g in groups for p in g.photos if p.path.exists()}  # 参与评选的照片和已经分给某张照片的文件, 不再当附带文件
 
-    def companions(p: Photo) -> List[Path]:
-        out = [f for f in find_companions(p, ocfg, cache) if f not in claimed]
-        claimed.update(out)
-        return out
+    def raw(f: Path) -> bool:
+        return is_raw(f, ocfg)
 
+    def in_place(f: Path) -> Path:
+        """留在原处; 以前 apply 进 keep/ 或 review/ 的放回根目录。"""
+        moved = any(d in f.parents for d in (keep_dir, review_dir))
+        return root_dir if moved else f.parent
+
+    def one(g: Group, p: Photo) -> List[Tuple[Path, Path]]:
+        here = p.path.exists()  # 原图已经删掉的版本组, 只剩它的 RAW 要安排
+        extra = [f for f in find_companions(p, root, ocfg, cache) if f not in claimed]
+        claimed.update(extra)
+        raws = [f for f in [p.path, *extra] if raw(f)]
+        extra.sort(key=lambda f: (not raw(f), not raws or f.parent != raws[0].parent))  # RAW 旁边的修图记录优先算 RAW 的
+        keep = here and p.final_keep
+        keep_raw = keep or (g.versions and not p.near and not raw(p.path)
+                            and any(q.final_keep and not q.near and q.path.exists() for q in g.photos))
+        targets, sidecar_done = [], set()
+        for f in ([p.path] if here else []) + extra:
+            owner = Path(f.stem)  # IMG_1.RW2.xmp -> IMG_1.RW2; IMG_1.xmp -> IMG_1, 有 RAW 时是 RAW 的
+            bare = f != p.path and not raw(f) and not raw(owner) and owner.name.lower() != p.path.name.lower()
+            if bare and not raw(p.path) and f.name.lower() in sidecar_done:  # RAW 有自己的一份, 这份是 JPG 的
+                bare, of_raw = False, False
+            else:
+                of_raw = raw(f) or f != p.path and raw(owner) or bare and bool(raws)
+            if bare:
+                sidecar_done.add(f.name.lower())
+            if not here and not of_raw:
+                continue
+            if p.path in stay:
+                d = in_place(f)
+            elif keep_raw if of_raw else keep:
+                d = keep_dir if of_raw or action == "copy" or p.path in whole else in_place(f)
+            else:
+                d = review_dir
+            targets.append((f, d))
+        moves = []
+        taken = {str(f).lower() for f, d in targets if f.parent == d}  # 已经在目标位置的不动
+        for f, d in targets:
+            if f.parent == d:
+                continue
+            dst = d / f.name
+            if str(dst).lower() in taken:  # 根目录和 RAW/ 里各有一个同名文件: 后一个放进 RAW 子文件夹(以后还找得到), 不覆盖
+                dst = d / next((s for s in raw_names if s.lower() == f.parent.name.lower()), raw_names[0]) / f.name
+            taken.add(str(dst).lower())
+            if dst != f:
+                moves.append((f, dst))
+        return moves
+
+    todo = [(g, p) for g in groups for p in g.photos
+            if p.path.exists() or g.versions and not p.near and not raw(p.path)]
     # 同名的两张照片(如 a.jpg 和 a.heic)共用一个 RAW: 只要有一张保留, RAW 就跟着保留的那张, 所以先处理保留的
-    here = [p for p in present if p.final_keep and p.path in stay]
-    for p in here:
-        companions(p)
-    keep = [(p, companions(p)) for p in present if p.final_keep and p.path not in stay]
-    drop = [(p, companions(p)) for p in present if not p.final_keep]
-    here_text = f"; 保留的植物照 {len(here)} 张留在原处" if stay else ""
+    todo.sort(key=lambda x: not (x[1].final_keep and x[1].path.exists()))
+    return [moves for g, p in todo if (moves := one(g, p))]
+
+
+def apply_actions(groups: List[Group], root: Path, ocfg: dict, action: str,
+                  whole: frozenset = frozenset(), stay: frozenset = frozenset()) -> bool:
+    """返回有没有要处理的文件。whole / stay 见 plan_moves(只有以前的植物模式分析的文件夹用到)。"""
+    photos = [p for g in groups for p in g.photos]
+    missing = sum(not p.path.exists() for p in photos)
+    if missing:
+        print(f"  ! {missing} 张照片已不在文件夹里(多半已经删掉), 将跳过")
+    plan = plan_moves(groups, root, ocfg, action, whole, stay)
+    _, keep_dir, review_dir = photo_dirs(root, ocfg)
+
+    def count(d: Optional[Path]) -> int:
+        return sum((dst.parent == root) if d is None else (d in dst.parents) for moves in plan for _, dst in moves)
 
     def leftovers():
-        report_unmanaged(unmanaged_files(root, ocfg, [p.path.name for g in groups for p in g.photos]),
+        report_unmanaged(unmanaged_files(root, ocfg, [p.path.name for p in photos]),
                          "根目录里另有 {n} 个文件没参与评选, 没有处理")
 
+    what = ", ".join(f"{name} {n} 个文件" for name, n in (
+        (f"{keep_dir.name}/", count(keep_dir)), (f"{review_dir.name}/", count(review_dir)), ("放回根目录", count(None))) if n)
+    if action == "copy":
+        rule = "选中的 -> {k}/ , 落选的 -> {r}/ , 原件不动"
+    elif ocfg["pair_raw"]:
+        rule = "保留的 JPG 留在原处, RAW -> {k}/ ; 落选的 JPG 和 RAW -> {r}/"
+    else:
+        rule = "保留的 JPG 留在原处; 落选的 -> {r}/ ; JPG 的同名 RAW 不处理"
+    rule = rule.format(k=keep_dir.name, r=review_dir.name)
+    demoted = [src for moves in plan for src, dst in moves
+               if is_raw(src, ocfg) and keep_dir in src.parents and review_dir in dst.parents]
     if action == "report":
-        n_keep, n_drop = (sum(len(c) for _, c in x) for x in (keep, drop))
-        print(f"[执行] action=report, 只预览不动文件: 将保留 {len(keep)} 张(RAW 等同名文件 {n_keep} 个), "
-              f"落选 {len(drop)} 张(RAW 等同名文件 {n_drop} 个){here_text}")
+        print(f"[执行] action=report, 只预览不动文件({rule}): {'将移动 ' + what if what else '没有要移动的文件'}")
+    else:
+        print(f"[执行] {action}: {rule}")
+    if demoted:
+        print(f"  ! 其中 {len(demoted)} 个 RAW 以前留在 {keep_dir.name}/ 里, 现在跟着落选的照片进 {review_dir.name}/: {describe_files(demoted)}")
+    if action == "report" or not plan:
+        if action != "report":
+            print("      照片都已经在该在的位置, 没有要处理的文件")
         leftovers()
-        return
-
-    keep_dir = root / ocfg["keep_dir"]
-    review_dir = root / ocfg["review_dir"]
-    print(f"[执行] {action}: 选中 -> {keep_dir.name}/ , 落选 -> {review_dir.name}/ "
-          f"({'同名 RAW 一起处理' if ocfg['pair_raw'] else '不处理 RAW'}){here_text}")
-    plan = [[(f, (dst_root if f.parent == root else dst_root / f.parent.name) / f.name) for f in [p.path] + extra]
-            for dst_root, items in ((keep_dir, keep), (review_dir, drop)) for p, extra in items]
+        return bool(plan)
     if action == "copy":
         need = sum(src.stat().st_size for moves in plan for src, dst in moves if not dst.exists())
         free = shutil.disk_usage(root).free
@@ -3055,7 +3313,7 @@ def apply_actions(groups: List[Group], root: Path, ocfg: dict, action: str, stay
             sys.exit(f"磁盘空间不够: 要复制 {need / 1e9:.1f} GB, 只剩 {free / 1e9:.1f} GB。没有复制任何文件; "
                      "可以改用 --action move, 不占额外空间")
     done, failed = [], 0
-    log = _moves_log(root / ocfg["report_dir"]) if action == "move" and plan else None
+    log = _moves_log(root / ocfg["report_dir"]) if action == "move" else None
     if log:
         _write_moves(log, root, plan)  # 先记下打算移动的, 中途断电也能撤销; 结束时改成实际移动了的
     try:
@@ -3063,7 +3321,7 @@ def apply_actions(groups: List[Group], root: Path, ocfg: dict, action: str, stay
             error = _transfer(moves, action)
             if error:
                 failed += 1
-                print(f"    ! {moves[0][0].name} 没有处理(同名 RAW 也留在原处): {error}")
+                print(f"    ! {moves[0][0].name} 没有处理(同名的其它文件也没有动): {error}")
             else:
                 done.append(moves)
     finally:
@@ -3071,10 +3329,21 @@ def apply_actions(groups: List[Group], root: Path, ocfg: dict, action: str, stay
             _write_moves(log, root, done)
         elif log:
             log.unlink(missing_ok=True)
-    print(f"      共处理 {sum(map(len, done))} 个文件" + (f"; {failed} 张照片没有处理, 原因见上" if failed else ""))
+    if action == "move":  # 只清理 keep/ review/ 里搬空了的; 用户自己的 RAW/ 不动
+        _remove_empty({src.parent for moves in done for src, _ in moves}, [keep_dir, review_dir])
+    print(f"      共处理 {sum(map(len, done))} 个文件"
+          + (f"; {failed} 张照片没有处理, 原因见上, 解决后再运行一次 apply" if failed else f": {what}"))
     if log and done:
-        print(f"      要全部放回原处: {self_cmd()} undo \"{root}\"")
+        print(f"      要放回原处: {self_cmd()} undo \"{root}\"")
     leftovers()
+    return True
+
+
+def _remove_empty(folders, inside: List[Path]):
+    """删掉 folders 里已经空了的文件夹和空了的上级, 只限 inside(含)以内。"""
+    for d in sorted({x for f in folders for x in [f, *f.parents]}, key=lambda x: -len(x.parts)):
+        if any(top == d or top in d.parents for top in inside):  # 先删 keep/RAW 再删 keep; 不空的(还有别的文件)留着
+            rmdir_if_empty(d)
 
 
 def _moves_log(rep_dir: Path) -> Path:
@@ -3095,11 +3364,13 @@ def _write_moves(log: Path, root: Path, plan: List[List[Tuple[Path, Path]]]):
 def undo_last_move(root: Path, rep_dir: Path) -> bool:
     """把最近一次 apply --action move 移动的文件放回原处, 返回有没有可撤销的记录。再运行一次就撤销更早的一次。
     只放回"新位置还在、原位置空着"的; 已经被移走、改名、删掉的列出来, 不去猜。"""
-    logs = sorted(rep_dir.glob(f"{MOVES_PREFIX}*.json")) if rep_dir.is_dir() else []
+    logs = _moves_logs(rep_dir)
     if not logs:
         return False
     log = logs[-1]
-    items = (_read_json(log) or {}).get("moves") or []
+    items = (_read_json(log) or {}).get("moves")
+    if not items:
+        sys.exit(f"移动记录读不出来, 没有放回任何文件: {log}")
     back, left, gone = 0, [], []
     for item in items:
         pairs = [(root / new, root / old) for old, new in item]
@@ -3111,12 +3382,7 @@ def undo_last_move(root: Path, rep_dir: Path) -> bool:
         else:
             back += sum(old.exists() for _, old in pairs)
     folders = {(root / new).parent for item in items for _, new in item}
-    for d in sorted(folders | {d.parent for d in folders}, key=lambda x: -len(x.parts)):
-        if root in d.parents:  # 先删 keep/RAW 再删 keep; 不空的(还有别的文件)删不掉, 留着
-            try:
-                d.rmdir()
-            except OSError:
-                pass
+    _remove_empty(folders, [d for d in root.iterdir() if d.is_dir() and any(d == f or d in f.parents for f in folders)])
     print(f"[撤销] {log.stem[len(MOVES_PREFIX):]} 的移动: 已放回 {back} 个文件")
     if gone:
         print(f"      有 {len(gone)} 个文件已不在 keep/ review/ 里(后来移走、改名或删除了), 没有处理: {describe_files(gone)}")
@@ -3128,9 +3394,27 @@ def undo_last_move(root: Path, rep_dir: Path) -> bool:
     return True
 
 
+def _move(src: Path, dst: Path):
+    """同一个盘里只改名。不用 shutil.move: 文件被别的程序占用时, 它会改成先复制再删除, 删不掉就留下一份多余的副本。"""
+    try:
+        os.rename(src, dst)
+    except OSError as e:
+        if e.errno != errno.EXDEV:
+            raise
+        try:  # keep/ 是指向别的盘的链接时
+            shutil.copy2(src, dst)
+            os.unlink(src)
+        except BaseException:
+            if src.exists():
+                dst.unlink(missing_ok=True)
+            raise
+
+
 def _transfer(moves: List[Tuple[Path, Path]], action: str) -> str:
     """移动或复制一张照片和它的 RAW 等同名文件, 返回错误说明(成功为空)。中途出错就把这一张已经处理的放回去,
     不让 JPG 和 RAW 分家; 目标已存在时不覆盖。"""
+    if len({str(dst).lower() for _, dst in moves}) < len(moves):
+        return "有两个文件会放到同一个位置"
     for _, dst in moves:
         if dst.exists():
             return f"目标已存在 {dst}"
@@ -3145,7 +3429,7 @@ def _transfer(moves: List[Tuple[Path, Path]], action: str) -> str:
                 os.rename(part, dst)
                 done[-1] = (src, dst)
             else:
-                shutil.move(str(src), str(dst))
+                _move(src, dst)
                 done.append((src, dst))
     except BaseException as e:  # 包括 Ctrl+C: 先把这一张放回去再退出
         error = str(e)
@@ -3154,7 +3438,7 @@ def _transfer(moves: List[Tuple[Path, Path]], action: str) -> str:
                 if action == "copy":
                     dst.unlink(missing_ok=True)
                 else:
-                    shutil.move(str(dst), str(src))
+                    _move(dst, src)
             except OSError as e2:
                 error += f"; 而且 {dst} 没能放回原处: {e2}"
         if not isinstance(e, OSError):
@@ -3188,7 +3472,7 @@ def write_csv(rep_dir: Path, groups: List[Group], keep_n: int,
 
 
 def _choose(groups: List[Group], keep_n: int, chosen: Dict[int, List[str]],
-            label: str) -> Dict[int, str]:
+            label: str, review_dir: Path) -> Dict[int, str]:
     """按 chosen 设置 final_keep; 没有出现在 chosen 中的组使用本地推荐。返回每组的决定来源。"""
     source = {}
     for g in groups:
@@ -3198,9 +3482,25 @@ def _choose(groups: List[Group], keep_n: int, chosen: Dict[int, List[str]],
         else:
             keep = {p.path.name for p in g.photos if is_local_keep(p, keep_n)}
             source[g.gid] = "本地"
+        if source[g.gid] != FINAL_LABEL:
+            keep = surviving(keep, g, review_dir)
         for p in g.photos:
             p.final_keep = p.path.name in keep
     return source
+
+
+def _save_applied(rep_dir: Path, manifest: dict, groups: List[Group], saved_at: Optional[str]):
+    """记下这次 apply 实际采用的决定(可能来自 AI、本地推荐或下载目录), 之后再 review 就从现在的样子开始。"""
+    keep = {str(g.gid): [p.path.name for p in g.photos if p.final_keep] for g in groups}
+    old = _read_json(rep_dir / FINAL_FILE)
+    if _belongs(old, manifest):
+        if {k: set(v) for k, v in old["keep"].items()} == {k: set(v) for k, v in keep.items()}:
+            return
+        _archive(rep_dir, (FINAL_FILE,))
+    _write_json(rep_dir / FINAL_FILE, {
+        "tool": "shotpick", "root": manifest["root"], "manifest_created": manifest["created"], "keep": keep,
+        # 和审阅页一样用 UTC, locate_final 按它比较先后
+        "saved_at": saved_at or datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")})
 
 
 def _belongs(d, manifest: dict) -> bool:
@@ -3279,6 +3579,8 @@ def cmd_sample(args, cfg):
 
 def cmd_analyze(args, cfg):
     root, rep_dir = _root_and_rep(args.folder, cfg)
+    if skip_applied(root, rep_dir, cfg, args):
+        return None
     hint = getattr(args, "subdirs_hint", "option")
     result = do_analyze(root, rep_dir, cfg, args.judge or _default_judge_mode(cfg), subdirs_hint=hint)
     if hint == "option":
@@ -3286,12 +3588,13 @@ def cmd_analyze(args, cfg):
     return result
 
 
-def _pending_state(root: Path, rep_dir: Path):
+def _pending_state(root: Path, rep_dir: Path, cfg: dict):
     """返回 (manifest, groups, 已有结论, 结论文件问题, 待评判相似组, 待评判单张, 全部相似组, 全部单张)。"""
-    manifest, groups = load_manifest(root, rep_dir)
+    manifest, groups = load_manifest(root, rep_dir, cfg["output"])
     decided, problems = load_ai_decisions(rep_dir, groups)
-    need_g = [g for g in groups if g.needs_judgment and not g.single]
-    need_s = [g for g in groups if g.needs_judgment and g.single]
+    need = to_judge(groups, manifest["keep_per_group"])
+    need_g = [g for g in need if not g.single]
+    need_s = [g for g in need if g.single]
     todo_g = [g for g in need_g if g.gid not in decided]
     todo_s = [g for g in need_s if g.gid not in decided]
     return manifest, groups, decided, problems, todo_g, todo_s, need_g, need_s
@@ -3316,7 +3619,7 @@ def _pending_subfolders(args, cfg):
     print(f"照片文件夹: {root}  (--subfolders: 根目录和一级子文件夹各自独立评判)")
     current = None
     for t in targets:
-        _, groups, _, problems, todo_g, todo_s, need_g, need_s = _pending_state(t, t / rep_name)
+        _, groups, _, problems, todo_g, todo_s, need_g, need_s = _pending_state(t, t / rep_name, cfg)
         left = len(todo_g) + len(todo_s)
         status = (f"相似组 剩余 {len(todo_g)}/{len(need_g)}, 单张 剩余 {len(todo_s)}/{len(need_s)}"
                   if left else "评判完成")
@@ -3344,7 +3647,7 @@ def _label(folder: Path, root: Path) -> str:
 
 
 def _pending_one(root: Path, rep_dir: Path, cfg: dict, limit: int, review_cmd: str, more: bool = False):
-    manifest, groups, decided, problems, todo_g, todo_s, need_g, need_s = _pending_state(root, rep_dir)
+    manifest, groups, decided, problems, todo_g, todo_s, need_g, need_s = _pending_state(root, rep_dir, cfg)
     keep_n = manifest["keep_per_group"]
     batch_dir = rep_dir / BATCH_DIR
 
@@ -3368,6 +3671,7 @@ def _pending_one(root: Path, rep_dir: Path, cfg: dict, limit: int, review_cmd: s
             print(f"\n全部评判完成。下一步请用户运行: {review_cmd}")
         return
 
+    ensure_sheets(todo_g[:limit] if todo_g else todo_s, groups, rep_dir, cfg["review"])
     nums = [int(m.group(1)) for f in batch_dir.glob("batch_*.json")
             if (m := re.match(r"batch_(\d+)", f.stem))] if batch_dir.is_dir() else []
     next_file = batch_dir / f"batch_{(max(nums) if nums else 0) + 1:03d}.json"
@@ -3424,7 +3728,7 @@ def _pending_singles(todo: List[Group], rep_dir: Path, limit: int):
 
 def cmd_judge(args, cfg):
     root, rep_dir = _root_and_rep(args.folder, cfg)
-    manifest, groups = load_manifest(root, rep_dir)
+    manifest, groups = load_manifest(root, rep_dir, cfg["output"])
     if old_plant_mode(manifest):
         sys.exit(OLD_PLANT_EXIT)
     if args.rpm is not None:
@@ -3436,34 +3740,42 @@ def cmd_judge(args, cfg):
 def cmd_review(args, cfg) -> bool:
     """返回是否已保存最终决定(--subfolders 依次审阅时, 中途放弃就停下)。"""
     root, rep_dir = _root_and_rep(args.folder, cfg)
-    manifest, groups = load_manifest(root, rep_dir)
+    manifest, groups = load_manifest(root, rep_dir, cfg["output"])
     nested = getattr(args, "in_batch", False)
     if nested:
         fd = _read_json(rep_dir / FINAL_FILE)
         if _belongs(fd, manifest) and not args.no_serve:
             print(f"      已经保存过最终决定, 跳过(要重新审阅就单独运行: {self_cmd()} review \"{root}\")")
             return True
-    gone = sum(not p.path.exists() for g in groups for p in g.photos)
-    if gone:
-        print(f"  ! {gone} 张照片已不在原位置(多半已经执行过 apply)。想改主意就先放回去: {self_cmd()} undo \"{root}\"")
-    html = write_review_html(root, rep_dir, manifest, groups)
+    photos = [p for g in groups for p in g.photos]
+    here = [p for p in photos if p.path.exists()]
+    if not here:
+        sys.exit(f"分析过的 {len(photos)} 张照片都不在这个文件夹里了: {root}")
+    if len(here) < len(photos):
+        print(f"      {len(photos) - len(here)} 张照片已不在文件夹里(多半已经删掉), 不再显示")
+    if any(p.path.parent != root for p in here):
+        print("      这个文件夹已经 apply 过。想改主意就直接改, 保存后再运行一次 apply, 照片会按新的决定重新归位")
+    ensure_thumbs(groups, rep_dir, cfg["review"])
+    html = write_review_html(root, rep_dir, manifest, groups, ocfg=cfg["output"])
     if args.no_serve:
         print(f"[审阅] 已生成: {html}")
         print("      双击打开; 点\"保存最终决定\"会下载 final_decisions.json, apply 时会自动找到")
         return True
     return serve_review(root, rep_dir, manifest, open_browser=not args.no_browser, port=args.port,
-                        next_hint=not nested)
+                        next_hint=not nested, ocfg=cfg["output"])
 
 
 def cmd_apply(args, cfg):
     root, rep_dir = _root_and_rep(args.folder, cfg)
-    manifest, groups = load_manifest(root, rep_dir)
+    manifest, groups = load_manifest(root, rep_dir, cfg["output"])
     keep_n = manifest["keep_per_group"]
     ai, problems = load_ai_decisions(rep_dir, groups)
     if args.use == "ai" or old_plant_mode(manifest):  # 植物模式还要用结论里的 kind 决定留在原处还是移走
         for m in problems:
             print(f"  ! AI 结论文件问题: {m}")
 
+    review_dir = photo_dirs(root, cfg["output"])[2]
+    saved_at = None
     if args.use == "final":
         path, data = locate_final(args.decisions, rep_dir, manifest)
         draft = _read_json(rep_dir / DRAFT_FILE)
@@ -3475,28 +3787,34 @@ def cmd_apply(args, cfg):
                      "  请先运行 review 并保存; 或用 --use ai(直接采用 AI 结论) / --use local(只用本地评分)")
         print(f"使用最终决定: {path}")
         chosen = {int(k): v for k, v in data["keep"].items()}
-        source = _choose(groups, keep_n, chosen, "人工终审")
-        lacking = sum(1 for g in groups if g.gid not in chosen)
+        source = _choose(groups, keep_n, chosen, FINAL_LABEL, review_dir)
+        saved_at = data.get("saved_at")
+        lacking = sum(1 for g in groups if g.gid not in chosen and any(p.path.exists() for p in g.photos))
         if lacking:
             print(f"  ! 最终决定中缺少 {lacking} 组, 这些组使用本地推荐")
     elif args.use == "ai":
-        source = _choose(groups, keep_n, {gid: d["keep"] for gid, d in ai.items()}, "AI")
+        source = _choose(groups, keep_n, {gid: d["keep"] for gid, d in ai.items()}, "AI", review_dir)
         lacking = sum(1 for g in groups if g.needs_judgment and g.gid not in ai)
         if lacking:
             print(f"  ! 有 {lacking} 组还没有 AI 结论, 这些组使用本地推荐")
     else:
-        source = _choose(groups, keep_n, {}, "本地")
+        source = _choose(groups, keep_n, {}, "本地", review_dir)
 
     kept = sum(p.final_keep for g in groups for p in g.photos)
     total = sum(len(g.photos) for g in groups)
     print(f"      {total} 张 -> 保留 {kept} 张, 落选 {total - kept} 张")
-    stay = frozenset()
-    if old_plant_mode(manifest):  # 植物照留在原处, 方便接着用植物鉴定工具处理; 风景照进 keep/
-        stay = frozenset(p.path for g in groups if (ai.get(g.gid) or {}).get("kind") not in ("scene", "风景")
-                         for p in g.photos if p.final_keep)
-    apply_actions(groups, root, cfg["output"], args.action, stay)
-    csv_path = write_csv(rep_dir, groups, keep_n, ai, source, args.action)
-    print(f"      记录: {csv_path}")
+    whole, stay = frozenset(), frozenset()
+    if old_plant_mode(manifest):  # 植物照留在原处, 方便接着用植物鉴定工具处理; 风景照整个进 keep/, 不和植物照混在一起
+        scene = {g.gid for g in groups if (ai.get(g.gid) or {}).get("kind") in ("scene", "风景")}
+        whole = frozenset(p.path for g in groups for p in g.photos if p.final_keep and g.gid in scene)
+        stay = frozenset(p.path for g in groups for p in g.photos if p.final_keep and g.gid not in scene)
+        print("      (以前的植物模式分析的: 保留的植物照连同 RAW 都留在原处, 风景照连同 RAW 都进 keep/)")
+    if apply_actions(groups, root, cfg["output"], args.action, whole, stay):
+        print(f"      记录: {write_csv(rep_dir, groups, keep_n, ai, source, args.action)}")
+    if args.action == "move":
+        _save_applied(rep_dir, manifest, groups, saved_at)
+        if cfg["output"]["clean_after_apply"]:
+            clean_report_images(rep_dir)
 
 
 def cmd_undo(args, cfg):
@@ -3568,6 +3886,7 @@ def cmd_run(args, cfg):
     if args.action:
         cfg["output"]["action"] = args.action
     root, rep_dir = _root_and_rep(args.folder, cfg)
+    skip_applied(root, rep_dir, cfg, args)
     mode = cfg["ai"]["mode"]
     if mode != "off":
         try:
@@ -3583,11 +3902,13 @@ def cmd_run(args, cfg):
         print("[评判] AI 已关闭 (--ai ambiguous / all 可开启)")
 
     ai, _ = load_ai_decisions(rep_dir, groups)
-    source = _choose(groups, keep_n, {gid: d["keep"] for gid, d in ai.items()}, "AI")
+    source = _choose(groups, keep_n, {gid: d["keep"] for gid, d in ai.items()}, "AI",
+                     photo_dirs(root, cfg["output"])[2])
     action = cfg["output"]["action"]
     apply_actions(groups, root, cfg["output"], action)
     csv_path = write_csv(rep_dir, groups, keep_n, ai, source, action)
-    html = write_review_html(root, rep_dir, manifest, groups, readonly=action in ("copy", "move"))
+    now = load_manifest(root, rep_dir, cfg["output"])[1]  # 照片可能已经移动, 重新定位
+    html = write_review_html(root, rep_dir, manifest, now, readonly=action in ("copy", "move"), ocfg=cfg["output"])
     kept = sum(p.final_keep for g in groups for p in g.photos)
     total = sum(len(g.photos) for g in groups)
     print(f"      报告: {csv_path}\n            {html}")
@@ -3658,7 +3979,7 @@ COMMANDS = {
     "pending": (cmd_pending, "第 2 步(agent 用): 列出下一批待评判的组和应写入的批次文件"),
     "judge": (cmd_judge, "第 2 步(API): 调用 config 中的多模态 API 评判, 可中断续跑"),
     "review": (cmd_review, "第 3 步: 打开审阅页, 人工确认后保存最终决定"),
-    "apply": (cmd_apply, "第 4 步: 按最终决定移动/复制照片(同名 RAW 一起处理)"),
+    "apply": (cmd_apply, "第 4 步: 按最终决定整理照片(保留的 JPG 留在原处, RAW 进 keep/; 落选的都进 review/)"),
     "undo": (cmd_undo, "撤销最近一次 apply 的移动, 把照片和 RAW 放回原处"),
     "run": (cmd_run, "一步到位(不经人工审阅); 不写子命令时默认就是它"),
 }
@@ -3700,6 +4021,8 @@ def build_parser(cmd: str) -> argparse.ArgumentParser:
         ap.add_argument("--action", choices=["report", "copy", "move"], help="文件处理方式")
     if cmd == "judge":
         ap.add_argument("--redo", action="store_true", help="忽略已有结论, 全部重新评判")
+    if cmd in ("run", "analyze"):
+        ap.add_argument("--redo", action="store_true", help="已经 apply 过的文件夹也重新分析(旧的结论和决定移到归档)")
     if cmd == "pending":
         ap.add_argument("--limit", type=int, default=10, help="每批列出多少组(默认 10)")
     if cmd == "review":

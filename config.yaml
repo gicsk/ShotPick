@@ -114,8 +114,9 @@ review:
 output:
   action: report             # 一步到位模式的处理方式: report=只出报告 / copy=复制 / move=移动
                              # (分步流程中由 apply --action 决定, 不看这一项)
-  keep_dir: keep             # 选中照片目录
-  review_dir: review         # 落选照片目录(不会删除任何文件)
+  keep_dir: keep             # 保留照片的 RAW 放这里(JPG 等成片留在原处; --action copy 时 JPG 也复制进来)
+  review_dir: review         # 落选照片目录, JPG 和 RAW 放在一起(程序不会删除照片, 确认不要了自己删)
+  clean_after_apply: true    # apply 移动照片后, 删掉 cull_report 里的缩略图和拼图省空间; 再 review 时会自动重新生成
   pair_raw: true             # 自动查找并连带处理同名 RAW(如 RW2)
   raw_subdirs: ["", "RAW", "raw"]   # 在照片同目录及这些子目录中找 RAW
   raw_extensions: [.rw2, .arw, .cr2, .cr3, .nef, .dng, .orf, .raf, .pef, .srw]

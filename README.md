@@ -9,7 +9,7 @@
 3. 借助 AI 逐组筛选（支持多模态 API 或 Claude Code 等编程 Agent，此步可选）；
 4. 在浏览器审阅页中最终确认，并执行文件归类。
 
-选中的照片移至 `keep/`，其余移至 `review/`，**全程不会删除任何文件**；同名的 RAW 及修图附属文件（`.xmp`、`.aae`、`.dop`、`.pp3`）会自动联动移动。
+保留的 JPG 留在原处，对应的 RAW 移至 `keep/`；落选照片的 JPG 和 RAW 一并移至 `review/`，确认不需要后可自行删除整个文件夹。**程序不会删除任何照片**，修图附属文件（`.xmp`、`.aae`、`.dop`、`.pp3`）随所属的 JPG 或 RAW 一起处理。
 
 ![审阅页：相似照片并排，标出本地推荐和 AI 推荐](docs/review.jpg)
 
@@ -74,7 +74,7 @@ shotpick models
 | `shotpick judge <目录>` | 第 2 步（API）：调用多模态模型逐组评判，支持断点续跑 |
 | `shotpick pending <目录>` | 第 2 步（Agent）：列出下一批待评判分组及结论写入路径 |
 | `shotpick review <目录>` | 第 3 步：启动本地审阅页人工确认，点击“保存最终决定” |
-| `shotpick apply <目录>` | 第 4 步：按最终决定移动照片；`--action report` 仅预览，`--action copy` 仅复制 |
+| `shotpick apply <目录>` | 第 4 步：按最终决定移动照片；`--action report` 仅预览，`--action copy` 不动原件，把选中和落选的照片分别复制到 `keep/` 和 `review/` |
 | `shotpick undo <目录>` | 撤销最近一次 `apply` 移动操作，还原照片及同名 RAW / 附属文件 |
 | `shotpick models` | 检查并下载模型权重 |
 | `shotpick sample <目录>` | 均匀抽取 40 张照片拼成预览图，快速了解目录内容 |
@@ -92,7 +92,7 @@ shotpick models
 - 点击照片即可切换保留或落选；点击 🔍 进入放大对比视图，支持多图同步缩放与平移，顶部显示快门、光圈、ISO 及焦距等拍摄参数。
 - AI 评判理由中提及的其他组（如“与组 27 重复”）会自动生成链接，点击即可与当前组并排对比。
 - 所有改动均自动保存为草稿；中途退出后重新运行 `review` 可恢复上次进度，并快速定位至上次浏览的分组。
-- 点击“保存最终决定”后页面锁定；执行 `apply` 之前可随时重新运行 `review` 修改决定，若已移动则可先通过 `undo` 还原。
+- 点击“保存最终决定”后页面锁定；之后仍可重新运行 `review` 修改决定，包括已经执行过 `apply` 的文件夹：保存后再运行一次 `apply`，照片会按新决定重新归位（已删除的照片不再显示）。
 
 | 快捷键 | 说明（放大对比视图） |
 |---|---|
@@ -105,6 +105,21 @@ shotpick models
 | Enter | 原图 100% / 适应窗口切换；支持滚轮缩放与拖拽平移 |
 | C | 单张 / 并排视图切换 |
 | R | 仅看当前组 / 与提及分组并排对比 |
+
+### 整理后的文件夹
+
+```text
+照片文件夹/
+├─ IMG_0001.JPG      保留的 JPG 等成片，留在原处
+├─ keep/             保留照片的 RAW
+├─ review/           落选照片的 JPG 和 RAW，确认不要后可整个删除
+└─ cull_report/      评判结论、最终决定、移动记录
+```
+
+- `apply` 移动照片后会清理 `cull_report/` 中的缩略图和拼图（占绝大部分体积），再次运行 `review` 时自动重新生成；如需保留，将 `output.clean_after_apply` 设为 `false`。
+- 整个 `cull_report/` 删除后不影响照片，但无法再 `undo`，重新审阅需要从 `analyze` 和 AI 评判重新开始（只有 RAW 的文件夹还要先把 `keep/` 里的 RAW 移回来）。
+- 已经 `apply` 过的文件夹再运行 `analyze` 会直接跳过，以免作废选好的结果；确实要重新分析时加 `--redo`。
+- 只保留修图版、不保留原图 JPG 时，RAW 仍会放入 `keep/`。
 
 ### 使用 Claude Code 等 Agent 评判
 
@@ -173,7 +188,7 @@ python -m pytest
 
 [中文](#shotpick) | **English**
 
-A non-destructive CLI photo culling tool: group bursts and near-duplicates locally, score sharpness, exposure, and aesthetics, optionally delegate selection to a multimodal AI or coding agent, and confirm the final picks side-by-side in your browser. **No files are ever deleted**: kept photos move to `keep/`, the rest to `review/`, and matching RAW files and sidecars (`.xmp`, `.aae`, `.dop`, `.pp3`) move together.
+A non-destructive CLI photo culling tool: group bursts and near-duplicates locally, score sharpness, exposure, and aesthetics, optionally delegate selection to a multimodal AI or coding agent, and confirm the final picks side-by-side in your browser. Kept JPGs stay where they are and their RAW files move to `keep/`; rejected JPGs and RAW files go to `review/` together, ready for you to delete. **ShotPick never deletes a photo**, and sidecars (`.xmp`, `.aae`, `.dop`, `.pp3`) follow the file they belong to.
 
 > Note: CLI output and the browser review interface are currently in Chinese.
 
@@ -184,7 +199,7 @@ shotpick analyze <folder> --keep 1    # 1. group and score locally; nothing leav
 shotpick judge   <folder>             # 2. judge each group via a multimodal API,
                                       #    or delegate to a coding agent (see .claude/skills/shotpick)
 shotpick review  <folder>             # 3. confirm in the browser (side-by-side, synchronized 100% zoom)
-shotpick apply   <folder>             # 4. move files (--action report previews, --action copy copies)
+shotpick apply   <folder>             # 4. move files (--action report previews, --action copy copies picks to keep/, rejects to review/)
 shotpick undo    <folder>             #    restore files from the latest apply
 ```
 
@@ -192,7 +207,7 @@ shotpick undo    <folder>             #    restore files from the latest apply
 - **Workflow options:** Step 2 is optional—skip it to review local picks directly. Pass `--subfolders` to process first-level date subdirectories independently. Use `shotpick sample <folder>` to generate a 40-photo contact sheet beforehand, or `shotpick pending <folder>` when delegating step 2 to a coding agent such as Claude Code (see [`.claude/skills/shotpick/SKILL.md`](.claude/skills/shotpick/SKILL.md)).
 - **AI providers:** Built-in support for Gemini, Claude, and OpenAI-compatible APIs (OpenAI, Qwen, GLM, Kimi, OpenRouter, or local Ollama). Provide keys via environment variables (e.g., `GEMINI_API_KEY`) or `config.local.yaml` (next to `config.yaml` for local/editable installs, or in the user config directory: `%APPDATA%\shotpick`, `~/Library/Application Support/shotpick`, `~/.config/shotpick`).
 - **Privacy:** `analyze`, `review`, and `apply` run entirely locally (`127.0.0.1` with a random URL token). Only `judge` (and one-shot mode with AI enabled) transmits data: downscaled copies (1024 px long edge; 3×3 grids for single-shot review) stripped of EXIF/GPS metadata, along with file names, sent to the configured provider.
-- **Browser review:** Side-by-side comparison with synchronized 100% zoom and pan, exposure metadata (shutter, aperture, ISO, focal length), clickable cross-references to groups mentioned in AI reasoning, undo (`Ctrl+Z`), and auto-saved drafts that persist across browser restarts.
+- **Browser review:** Side-by-side comparison with synchronized 100% zoom and pan, exposure metadata (shutter, aperture, ISO, focal length), clickable cross-references to groups mentioned in AI reasoning, undo (`Ctrl+Z`), and auto-saved drafts that persist across browser restarts. Changed your mind after `apply`? Run `review` and `apply` again; files are re-sorted to match. `apply` also clears the thumbnails in `cull_report/` (rebuilt on demand; set `output.clean_after_apply: false` to keep them), and `analyze` skips folders that were already applied unless you pass `--redo`.
 - **Formats & limitations:** Supports JPG, PNG, WebP, HEIC (via `pillow-heif`), and RAW-only directories (scored using embedded previews). Tested with Nikon NEF, Panasonic RW2, and Olympus ORF (Canon CR3 falls back to file mtime and portrait previews may appear unrotated; Nikon HE/HE* compressed NEF is untested). Not suited for botanical documentation shoots where different views of the same plant may be grouped together.
 - **Status & development:** Developed and tested in production on Windows with an NVIDIA GPU; macOS and Linux are verified via the automated test suite (`python -m pip install -e ".[test]" && python -m pytest`), with models running on CPU on macOS. Screenshot sample images are from [scikit-image](https://scikit-image.org) (CC0).
 - **License:** MIT for this repository (see [`LICENSE`](LICENSE)). Optional scoring models and third-party dependencies are governed by their own licenses—notably, **`pyiqa` (the `iqa` extra, including TOPIQ models) is licensed under PolyForm Noncommercial 1.0.0 (noncommercial use only)**. Omit `iqa` or disable `use_aesthetic_model` and `use_tech_model` for commercial use. Other dependencies: PyTorch, NumPy, ImageHash (BSD); OpenCV, requests (Apache-2.0); Pillow (MIT-CMU / HPND); `pillow-heif` (BSD-3-Clause; bundled `libheif` is LGPL-3.0).

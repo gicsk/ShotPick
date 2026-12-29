@@ -4,9 +4,11 @@ import io
 import json
 import shutil
 import socket
+import subprocess
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -334,33 +336,262 @@ def test_apply_moves_raw_and_sidecars_together(burst, cfg):
     pc.apply_actions(groups, root, cfg["output"], "move")
     assert names(root) == sorted([
         "RAW/IMG_0777.RW2", "clip.mp4",
-        "keep/IMG_0001.JPG", "keep/IMG_0009.JPG", "keep/RAW/IMG_0001.RW2", "keep/RAW/IMG_0001.xmp",
+        "IMG_0001.JPG", "IMG_0009.JPG", "keep/IMG_0001.RW2", "keep/IMG_0001.xmp",
         "review/IMG_0002.JPG", "review/IMG_0003.JPG", "review/IMG_0003.JPG.xmp",
-        "review/RAW/IMG_0002.rw2", "review/RAW/IMG_0002.RW2.xmp"])
+        "review/IMG_0002.rw2", "review/IMG_0002.RW2.xmp"])
+
+
+def test_kept_jpg_stays_with_its_own_sidecars(burst, cfg):
+    """保留的 JPG 和 JPG 自己的修图记录留在原处; 有 RAW 时 IMG_1.xmp 是 RAW 的, 没有 RAW 时是 JPG 的。"""
+    root, _, _, groups = burst
+    for f in ("IMG_0001.RW2", "IMG_0001.xmp", "IMG_0001.JPG.xmp", "IMG_0009.aae"):
+        (root / f).write_bytes(b"x")
+    decide(groups, {"IMG_0001.JPG", "IMG_0009.JPG"})
+    pc.apply_actions(groups, root, cfg["output"], "move")
+    assert names(root) == sorted(["IMG_0001.JPG", "IMG_0001.JPG.xmp", "IMG_0009.JPG", "IMG_0009.aae", "keep/IMG_0001.RW2",
+                                  "keep/IMG_0001.xmp", "review/IMG_0002.JPG", "review/IMG_0003.JPG"])
+
+
+def test_same_raw_name_in_root_and_raw_folder(burst, cfg):
+    root, rep, _, groups = burst
+    (root / "RAW").mkdir()
+    for f in ("IMG_0001.RW2", "RAW/IMG_0001.RW2", "IMG_0002.RW2", "RAW/IMG_0002.RW2"):
+        (root / f).write_text(f)
+    before = names(root)
+    decide(groups, {"IMG_0001.JPG"})
+    for _ in range(2):  # 再 apply 一次不会再动
+        pc.apply_actions(groups, root, cfg["output"], "move")
+        assert (root / "keep/IMG_0001.RW2").read_text() == "IMG_0001.RW2"
+        assert (root / "keep/RAW/IMG_0001.RW2").read_text() == "RAW/IMG_0001.RW2"
+        assert (root / "review/IMG_0002.RW2").read_text() == "IMG_0002.RW2"
+        assert (root / "review/RAW/IMG_0002.RW2").read_text() == "RAW/IMG_0002.RW2"
+        groups = pc.load_manifest(root, rep)[1]
+        decide(groups, {"IMG_0001.JPG"})
+    assert pc.undo_last_move(root, rep) and names(root) == before
+
+
+def test_change_mind_after_apply(burst, cfg, capsys):
+    """apply 之后直接改决定再 apply, 照片按新的决定归位; 每次 apply 都能单独撤销。"""
+    root, rep, _, groups = burst
+    (root / "RAW").mkdir()
+    for f in ("RAW/IMG_0001.RW2", "RAW/IMG_0002.RW2"):
+        (root / f).write_bytes(b"x")
+    before = names(root)
+    decide(groups, {"IMG_0001.JPG", "IMG_0009.JPG"})
+    pc.apply_actions(groups, root, cfg["output"], "move")
+    first = names(root)
+    assert first == sorted(["IMG_0001.JPG", "IMG_0009.JPG", "keep/IMG_0001.RW2", "review/IMG_0002.JPG",
+                            "review/IMG_0002.RW2", "review/IMG_0003.JPG"])
+    groups = pc.load_manifest(root, rep)[1]
+    decide(groups, {"IMG_0002.JPG", "IMG_0009.JPG"})
+    pc.apply_actions(groups, root, cfg["output"], "move")
+    assert names(root) == sorted(["IMG_0002.JPG", "IMG_0009.JPG", "keep/IMG_0002.RW2", "review/IMG_0001.JPG",
+                                  "review/IMG_0001.RW2", "review/IMG_0003.JPG"])
+    capsys.readouterr()
+    groups = pc.load_manifest(root, rep)[1]
+    decide(groups, {"IMG_0002.JPG", "IMG_0009.JPG"})
+    pc.apply_actions(groups, root, cfg["output"], "move")
+    assert "没有要处理的文件" in capsys.readouterr().out
+    assert pc.undo_last_move(root, rep) and names(root) == first
+    assert pc.undo_last_move(root, rep) and names(root) == before
+
+
+def test_folder_applied_with_the_old_layout(burst, cfg):
+    """0.3.0 及以前: 保留的 JPG 也在 keep/, RAW 在 keep/RAW/。再 apply 一次就变成新的样子。"""
+    root, rep, _, _ = burst
+    for old, new in (("IMG_0001.JPG", "keep"), ("IMG_0009.JPG", "keep"), ("IMG_0002.JPG", "review"), ("IMG_0003.JPG", "review")):
+        (root / new / "RAW").mkdir(parents=True, exist_ok=True)
+        (root / old).rename(root / new / old)
+    (root / "keep/RAW/IMG_0001.RW2").write_bytes(b"x")
+    (root / "review/RAW/IMG_0002.RW2").write_bytes(b"x")
+    groups = pc.load_manifest(root, rep)[1]
+    decide(groups, {"IMG_0001.JPG", "IMG_0009.JPG"})
+    pc.apply_actions(groups, root, cfg["output"], "move")
+    assert names(root) == sorted(["IMG_0001.JPG", "IMG_0009.JPG", "keep/IMG_0001.RW2", "review/IMG_0002.JPG",
+                                  "review/IMG_0002.RW2", "review/IMG_0003.JPG"])
+    assert not (root / "keep/RAW").exists() and not (root / "review/RAW").exists()
+
+
+def test_raw_stays_when_only_the_edited_copy_is_kept(tmp_path, cfg):
+    make_photo(tmp_path / "a.jpg", scene=1, subsec="11")
+    make_photo(tmp_path / "a-2.jpg", scene=1, subsec="11")
+    for f in ("a.rw2", "a.xmp", "a.jpg.xmp"):
+        (tmp_path / f).write_bytes(b"x")
+    _, groups = pc.do_analyze(tmp_path, tmp_path / "cull_report", cfg, "off")
+    assert groups[0].versions
+    decide(groups, {"a-2.jpg"})
+    pc.apply_actions(groups, tmp_path, cfg["output"], "move")
+    assert names(tmp_path) == ["a-2.jpg", "keep/a.rw2", "keep/a.xmp", "review/a.jpg", "review/a.jpg.xmp"]
+
+
+def test_copy_then_move(burst, cfg):
+    """copy 把选中的整个复制进 keep/, 原件不动; 之后 move 不会把副本当成要跟着走的文件。"""
+    root, rep, _, _ = burst
+    (root / "IMG_0001.RW2").write_bytes(b"x")
+    groups = pc.load_manifest(root, rep)[1]
+    before = names(root)
+    decide(groups, {"IMG_0001.JPG", "IMG_0009.JPG"})
+    pc.apply_actions(groups, root, cfg["output"], "copy")
+    copies = ["keep/IMG_0001.JPG", "keep/IMG_0001.RW2", "keep/IMG_0009.JPG", "review/IMG_0002.JPG", "review/IMG_0003.JPG"]
+    assert names(root) == sorted(before + copies)
+    groups = pc.load_manifest(root, rep)[1]
+    decide(groups, {"IMG_0001.JPG", "IMG_0009.JPG"})
+    pc.apply_actions(groups, root, cfg["output"], "move")  # 目标位置都有副本了, 不覆盖
+    assert names(root) == sorted(before + copies)
+
+
+def test_locked_file_leaves_no_copy_behind(burst, cfg, monkeypatch):
+    """文件被别的程序占用时改名会失败; 不能退而复制一份, 否则以后每次都提示"目标已存在"。"""
+    root, rep, _, groups = burst
+    (root / "IMG_0001.RW2").write_bytes(b"x")
+    before = names(root)
+    decide(groups, set())
+    rename = pc.os.rename
+
+    def locked(src, dst):
+        if str(src).endswith(".RW2"):
+            raise PermissionError(13, "文件被占用")
+        rename(src, dst)
+    monkeypatch.setattr(pc.os, "rename", locked)
+    pc.apply_actions(groups, root, cfg["output"], "move")
+    monkeypatch.undo()
+    assert {"IMG_0001.JPG", "IMG_0001.RW2"} <= set(names(root)) and "review/IMG_0001.RW2" not in names(root)
+    groups = pc.load_manifest(root, rep)[1]
+    decide(groups, set())
+    pc.apply_actions(groups, root, cfg["output"], "move")
+    assert names(root) == sorted("review/" + n for n in before)
+
+
+def test_keep_folder_on_another_drive(tmp_path, monkeypatch):
+    def other_drive(src, dst):
+        raise OSError(pc.errno.EXDEV, "不在同一个盘")
+    monkeypatch.setattr(pc.os, "rename", other_drive)
+    (tmp_path / "a").write_text("x")
+    pc._move(tmp_path / "a", tmp_path / "b")
+    assert (tmp_path / "b").read_text() == "x" and not (tmp_path / "a").exists()
+    unlink = pc.os.unlink
+
+    def locked(p, **kw):
+        if Path(p).name == "b":
+            raise PermissionError("被占用")
+        unlink(p, **kw)
+    monkeypatch.setattr(pc.os, "unlink", locked)
+    with pytest.raises(PermissionError):
+        pc._move(tmp_path / "b", tmp_path / "c")
+    monkeypatch.undo()
+    assert [f.name for f in tmp_path.iterdir()] == ["b"]
+
+
+def test_jpg_exported_next_to_a_kept_raw_is_not_the_photo(burst, cfg):
+    """用户从 keep/ 里的 RAW 导出同名 JPG: 改主意时动的是原来那张, 不是导出的。"""
+    root, rep, _, groups = burst
+    (root / "IMG_0001.RW2").write_bytes(b"x")
+    original = (root / "IMG_0001.JPG").read_bytes()
+
+    def apply(keep):
+        groups = pc.load_manifest(root, rep)[1]
+        decide(groups, keep)
+        pc.apply_actions(groups, root, cfg["output"], "move")
+    apply({"IMG_0001.JPG"})
+    (root / "keep" / "IMG_0001.jpg").write_bytes(b"export")
+    apply(set())
+    apply(set())
+    assert (root / "review" / "IMG_0001.JPG").read_bytes() == original
+    apply({"IMG_0001.JPG"})
+    assert (root / "IMG_0001.JPG").read_bytes() == original and (root / "keep" / "IMG_0001.RW2").exists()
+    apply(set())
+    shutil.rmtree(root / "review")
+    apply(set())
+    assert (root / "keep" / "IMG_0001.jpg").read_bytes() == b"export"
+
+
+def test_sidecar_next_to_the_raw_belongs_to_the_raw(burst, cfg):
+    root, rep, _, _ = burst
+    (root / "RAW").mkdir()
+    for f in ("IMG_0001.xmp", "RAW/IMG_0001.RW2", "RAW/IMG_0001.xmp"):
+        (root / f).write_text(f)
+    for keep in ({"IMG_0001.JPG"}, {"IMG_0001.JPG"}, set(), {"IMG_0001.JPG"}):
+        groups = pc.load_manifest(root, rep)[1]
+        decide(groups, keep)
+        pc.apply_actions(groups, root, cfg["output"], "move")
+        where = root / ("keep" if keep else "review")
+        assert (where / "IMG_0001.RW2").exists() and (where / "IMG_0001.xmp").read_text() == "RAW/IMG_0001.xmp"
+    assert (root / "IMG_0001.xmp").read_text() == "IMG_0001.xmp"
+
+
+def test_raw_follows_the_edited_copy_after_the_original_is_deleted(tmp_path, cfg):
+    make_photo(tmp_path / "a.jpg", scene=1, subsec="11")
+    make_photo(tmp_path / "a-2.jpg", scene=1, subsec="11")
+    (tmp_path / "a.rw2").write_bytes(b"x")
+    rep = tmp_path / "cull_report"
+    pc.do_analyze(tmp_path, rep, cfg, "off")
+    for keep, expected in (({"a-2.jpg"}, ["a-2.jpg", "keep/a.rw2"]), (set(), ["review/a-2.jpg", "review/a.rw2"])):
+        groups = pc.load_manifest(tmp_path, rep)[1]
+        decide(groups, keep)
+        pc.apply_actions(groups, tmp_path, cfg["output"], "move")
+        (tmp_path / "review" / "a.jpg").unlink(missing_ok=True)
+        assert names(tmp_path) == expected
+
+
+def test_unreadable_move_log_is_kept(burst, cfg):
+    root, rep, _, groups = burst
+    decide(groups, set())
+    pc.apply_actions(groups, root, cfg["output"], "move")
+    log = next(rep.glob("moves_*.json"))
+    text = log.read_text(encoding="utf-8")
+    log.write_text(text[:40], encoding="utf-8")
+    with pytest.raises(SystemExit, match="读不出来"):
+        pc.undo_last_move(root, rep)
+    log.write_text(text, encoding="utf-8")
+    assert pc.undo_last_move(root, rep)
+
+
+def test_raw_leaving_keep_is_announced(burst, cfg, capsys):
+    root, rep, _, groups = burst
+    (root / "IMG_0001.RW2").write_bytes(b"x")
+    decide(groups, {"IMG_0001.JPG"})
+    pc.apply_actions(groups, root, cfg["output"], "move")
+    assert "以前留在" not in capsys.readouterr().out
+    groups = pc.load_manifest(root, rep)[1]
+    decide(groups, set())
+    pc.apply_actions(groups, root, cfg["output"], "report")
+    assert "1 个 RAW 以前留在 keep/ 里" in capsys.readouterr().out
+
+
+def test_empty_folders_are_removed_even_when_read_only(burst, cfg):
+    root, rep, _, groups = burst
+    before = names(root)
+    decide(groups, set())
+    pc.apply_actions(groups, root, cfg["output"], "move")
+    if pc.sys.platform == "win32":  # OneDrive 里的文件夹带只读属性
+        subprocess.run(["attrib", "+R", str(root / "review")], check=True)
+    assert pc.undo_last_move(root, rep) and names(root) == before and not (root / "review").exists()
 
 
 def test_pair_raw_off_still_moves_sidecars(burst, cfg, capsys):
     root, _, _, groups = burst
     for f in ("IMG_0001.RW2", "IMG_0001.xmp", "IMG_0001.RW2.xmp"):
         (root / f).write_bytes(b"x")
+    (root / "IMG_0002.xmp").write_bytes(b"x")
     cfg["output"]["pair_raw"] = False
-    decide(groups, {"IMG_0001.JPG"})
+    decide(groups, set())
     pc.apply_actions(groups, root, cfg["output"], "move")
-    assert (root / "keep" / "IMG_0001.xmp").exists()
+    assert (root / "IMG_0001.xmp").exists(), "有 RAW 时 IMG_1.xmp 是 RAW 的, 和 RAW 一起留下"
+    assert (root / "review" / "IMG_0002.xmp").exists()
     assert (root / "IMG_0001.RW2").exists() and (root / "IMG_0001.RW2.xmp").exists()
     assert "没有处理: IMG_0001.RW2" in capsys.readouterr().out
 
 
 def test_apply_never_splits_or_overwrites(burst, cfg, capsys):
     root, _, _, groups = burst
-    for f in ("RAW/IMG_0001.RW2", "RAW/IMG_0002.RW2", "keep/IMG_0001.JPG"):
+    for f in ("RAW/IMG_0001.RW2", "RAW/IMG_0002.RW2", "review/IMG_0002.JPG"):
         (root / f).parent.mkdir(exist_ok=True)
         (root / f).write_bytes(b"old")
     decide(groups, {"IMG_0001.JPG"})
     pc.apply_actions(groups, root, cfg["output"], "move")
     left = names(root)
-    assert "IMG_0001.JPG" in left and "RAW/IMG_0001.RW2" in left and "review/RAW/IMG_0002.RW2" in left
-    assert (root / "keep" / "IMG_0001.JPG").read_bytes() == b"old"
+    assert "IMG_0002.JPG" in left and "RAW/IMG_0002.RW2" in left and "keep/IMG_0001.RW2" in left
+    assert (root / "review" / "IMG_0002.JPG").read_bytes() == b"old"
     assert "1 张照片没有处理" in capsys.readouterr().out
 
 
@@ -369,8 +600,8 @@ def test_apply_puts_photo_back_when_raw_is_locked(burst, cfg, monkeypatch, actio
     root, _, _, groups = burst
     (root / "IMG_0001.RW2").write_bytes(b"x")
     before = names(root)
-    decide(groups, {p.path.name for g in groups for p in g.photos})
-    real = {"move": shutil.move, "copy2": shutil.copy2}
+    decide(groups, set())
+    real = {"move": pc._move, "copy2": shutil.copy2}
 
     def locked(kind):
         def f(src, dst):
@@ -378,11 +609,11 @@ def test_apply_puts_photo_back_when_raw_is_locked(burst, cfg, monkeypatch, actio
                 raise PermissionError("文件被占用")
             return real[kind](src, dst)
         return f
-    monkeypatch.setattr(shutil, "move", locked("move"))
+    monkeypatch.setattr(pc, "_move", locked("move"))
     monkeypatch.setattr(shutil, "copy2", locked("copy2"))
     pc.apply_actions(groups, root, cfg["output"], action)
     after = names(root)
-    assert {"IMG_0001.JPG", "IMG_0001.RW2"} <= set(after) and "keep/IMG_0001.JPG" not in after
+    assert {"IMG_0001.JPG", "IMG_0001.RW2"} <= set(after) and "review/IMG_0001.JPG" not in after
     assert not [f for f in after if f.endswith(".part")]
     if action == "copy":
         assert set(before) <= set(after)
@@ -397,21 +628,21 @@ def test_copy_checks_disk_space_first(burst, cfg, monkeypatch):
         pc.apply_actions(groups, root, cfg["output"], "copy")
     assert names(root) == before
     pc.apply_actions(groups, root, cfg["output"], "move")  # 同一个盘内移动不占空间
-    assert "keep/IMG_0001.JPG" in names(root)
+    assert "review/IMG_0002.JPG" in names(root)
 
 
 def test_ctrl_c_while_moving_does_not_split_a_pair(burst, cfg, monkeypatch):
     root, _, _, groups = burst
     (root / "IMG_0001.RW2").write_bytes(b"x")
-    decide(groups, {"IMG_0001.JPG"})
-    move, calls = shutil.move, []
+    decide(groups, {"IMG_0002.JPG", "IMG_0003.JPG", "IMG_0009.JPG"})
+    move, calls = pc._move, []
 
     def interrupted(src, dst):
         calls.append(src)
         if len(calls) == 2:
             raise KeyboardInterrupt
         return move(src, dst)
-    monkeypatch.setattr(shutil, "move", interrupted)
+    monkeypatch.setattr(pc, "_move", interrupted)
     with pytest.raises(KeyboardInterrupt):
         pc.apply_actions(groups, root, cfg["output"], "move")
     assert {"IMG_0001.JPG", "IMG_0001.RW2"} <= set(names(root))
@@ -426,7 +657,7 @@ def test_shared_raw_follows_the_kept_photo(tmp_path, cfg, action):
     _, groups = pc.do_analyze(tmp_path, tmp_path / "cull_report", cfg, "off")
     decide(groups, {"a.png"})
     pc.apply_actions(groups, tmp_path, cfg["output"], action)
-    assert {"keep/a.png", "keep/a.rw2", "review/a.jpg"} <= set(names(tmp_path))
+    assert {"keep/a.rw2", "review/a.jpg", "a.png" if action == "move" else "keep/a.png"} <= set(names(tmp_path))
     assert "review/a.rw2" not in names(tmp_path)
 
 
@@ -453,20 +684,20 @@ def test_undo_puts_everything_back(burst, cfg, capsys):
     assert not (root / "keep").exists() and not (root / "review").exists()
     assert not pc.undo_last_move(root, rep), "没有更早的记录"
     pc.apply_actions(groups, root, cfg["output"], "move")
-    assert (root / "keep" / "RAW" / "IMG_0001.RW2").exists(), "撤销后可以重新 apply"
+    assert (root / "keep" / "IMG_0001.RW2").exists(), "撤销后可以重新 apply"
 
 
 def test_undo_leaves_conflicts_alone(burst, cfg, capsys):
     root, rep, _, groups = burst
     (root / "IMG_0001.RW2").write_bytes(b"raw")
-    decide(groups, {"IMG_0001.JPG", "IMG_0009.JPG"})
+    decide(groups, {"IMG_0002.JPG"})
     pc.apply_actions(groups, root, cfg["output"], "move")
     (root / "IMG_0001.JPG").write_bytes(b"new")            # 原位置又有了同名文件
-    (root / "keep" / "IMG_0009.JPG").unlink()              # 用户自己删了一张
+    (root / "review" / "IMG_0009.JPG").unlink()            # 用户自己删了一张
     (root / "review" / "note.txt").write_text("x")
     assert pc.undo_last_move(root, rep)
     assert (root / "IMG_0001.JPG").read_bytes() == b"new"
-    assert {"keep/IMG_0001.JPG", "keep/IMG_0001.RW2", "review/note.txt", "IMG_0002.JPG"} <= set(names(root))
+    assert {"review/IMG_0001.JPG", "review/IMG_0001.RW2", "review/note.txt", "IMG_0003.JPG"} <= set(names(root))
     out = capsys.readouterr().out
     assert "IMG_0009.JPG" in out and "1 张没能放回" in out
     (root / "IMG_0001.JPG").unlink()
@@ -476,15 +707,15 @@ def test_undo_leaves_conflicts_alone(burst, cfg, capsys):
 def test_interrupted_apply_can_be_undone(burst, cfg, monkeypatch):
     root, rep, _, groups = burst
     before = names(root)
-    decide(groups, {"IMG_0001.JPG"})
-    move, calls = shutil.move, []
+    decide(groups, set())
+    move, calls = pc._move, []
 
     def interrupted(src, dst):
         calls.append(src)
         if len(calls) == 3:
             raise KeyboardInterrupt
         return move(src, dst)
-    monkeypatch.setattr(shutil, "move", interrupted)
+    monkeypatch.setattr(pc, "_move", interrupted)
     with pytest.raises(KeyboardInterrupt):
         pc.apply_actions(groups, root, cfg["output"], "move")
     monkeypatch.undo()
@@ -497,7 +728,7 @@ def test_same_folder_spelled_twice(tmp_path, cfg):
     (tmp_path / "RAW").mkdir()
     (tmp_path / "RAW" / "a.RW2").write_bytes(b"x")
     p = pc.Photo(tmp_path / "a.JPG", pc.datetime.now())
-    assert len(pc.find_companions(p, cfg["output"])) == 1
+    assert len(pc.find_companions(p, tmp_path, cfg["output"])) == 1
 
 
 def test_missing_key_message_names_the_file(tmp_path, monkeypatch):
@@ -638,6 +869,167 @@ def test_review_draft_then_save(server):
     assert pc.locate_final(None, rep, manifest)[1]["keep"] == msg["keep"]
 
 
+def page_data(html: Path) -> dict:
+    return json.loads(html.read_text(encoding="utf-8").split('type="application/json">')[1].split("</script>")[0])
+
+
+def test_review_after_apply(burst, cfg, monkeypatch, capsys):
+    """apply 之后: 缩略图已清掉, 再 review 时重新生成; 落选的照片删掉后不再显示, 以前对它们的决定还在。"""
+    root, rep, manifest, groups = burst
+    batch(rep, {"1": {"keep": [1], "reason": "x"}, "2": {"keep": [], "reason": "与组 1 重复"}})
+    top = groups[0].ranked()[0].path.name
+    raw = Path(top).stem + ".RW2"
+    (root / raw).write_bytes(b"x")
+    keep = {"manifest_created": manifest["created"], "root": manifest["root"], "keep": {"1": [top], "2": []}}
+    (rep / pc.FINAL_FILE).write_text(json.dumps(keep), encoding="utf-8")
+    run_cli(monkeypatch, "apply", root)
+    assert not (rep / "thumbs").exists() and not (rep / "sheets").exists() and not (rep / pc.REVIEW_HTML).exists()
+    assert sorted(f.name for f in root.iterdir() if f.is_file()) == [top] and (root / "keep" / raw).exists()
+
+    run_cli(monkeypatch, "review", root, "--no-serve")
+    assert "已经 apply 过" in capsys.readouterr().out and len(list((rep / "thumbs").iterdir())) == 4
+    at = {p["file"]: p["at"] for g in page_data(rep / pc.REVIEW_HTML)["groups"] for p in g["photos"]}
+    assert at[top] == top and at["IMG_0009.JPG"] == "review/IMG_0009.JPG"
+
+    shutil.rmtree(root / "review")
+    run_cli(monkeypatch, "review", root, "--no-serve")
+    assert "3 张照片已不在文件夹里" in capsys.readouterr().out
+    data = page_data(rep / pc.REVIEW_HTML)
+    assert [[p["file"] for p in g["photos"]] for g in data["groups"]] == [[top]] and data["final"] == {"1": [top]}
+
+    box = {}
+    _, groups = pc.load_manifest(root, rep)
+    t = threading.Thread(target=lambda: box.update(ok=pc.serve_review(root, rep, manifest, False, 0)), daemon=True)
+    t.start()
+    out = ""
+    while "http://" not in out:
+        time.sleep(0.05)
+        out += capsys.readouterr().out
+    base = out.split("[审阅] ")[1].split("/cull_report/")[0]
+    assert post(base + "/__save__", dict(keep, keep={"1": []})) == 200  # 页面上只剩组 1, 这次连它也不要了
+    t.join(5)
+    assert json.loads((rep / pc.FINAL_FILE).read_text(encoding="utf-8"))["keep"] == {"1": [], "2": []}
+    run_cli(monkeypatch, "apply", root)
+    assert names(root) == sorted([f"review/{top}", f"review/{raw}"]), "RAW 从 keep/ 跟着去 review/"
+    assert "缺少" not in capsys.readouterr().out
+
+
+def test_recommendation_after_the_recommended_photo_is_deleted(burst, cfg, monkeypatch):
+    """AI 和本地都推荐 1 号, 用户留了 2 号并删掉 review/: 不能因此把 2 号标成建议删除, 采用推荐时也不能把它扔掉。"""
+    root, rep, manifest, groups = burst
+    a, b, _ = (p.path.name for p in groups[0].ranked())
+    batch(rep, {"1": {"keep": [1], "reason": "x"}, "2": {"keep": [], "reason": "糊"}})
+    keep = {"manifest_created": manifest["created"], "root": manifest["root"], "keep": {"1": [b], "2": ["IMG_0009.JPG"]}}
+    (rep / pc.FINAL_FILE).write_text(json.dumps(keep), encoding="utf-8")
+    run_cli(monkeypatch, "apply", root)
+    shutil.rmtree(root / "review")
+    run_cli(monkeypatch, "review", root, "--no-serve")
+    one, two = page_data(rep / pc.REVIEW_HTML)["groups"]
+    assert one["ai"]["keep"] == [b] and one["photos"][0]["local_keep"] and two["ai"]["keep"] == []
+    for use in ("ai", "local"):
+        run_cli(monkeypatch, "apply", root, "--use", use)
+        assert b in names(root), use
+
+
+def test_review_starts_from_what_was_applied(burst, monkeypatch):
+    """决定来自 --use ai 或下载目录时, 之后的审阅也要从实际执行的结果开始; 被替换的旧决定归档。"""
+    root, rep, manifest, groups = burst
+    batch(rep, {"1": {"keep": [2], "reason": "x"}, "2": {"keep": [], "reason": "糊"}})
+    second = groups[0].ranked()[1].path.name
+    old = {"manifest_created": manifest["created"], "root": manifest["root"], "saved_at": "2026-12-01T00:00:00.000Z",
+           "keep": {"1": [], "2": []}}
+    (rep / pc.FINAL_FILE).write_text(json.dumps(old), encoding="utf-8")
+    run_cli(monkeypatch, "apply", root, "--use", "ai")
+    assert json.loads((rep / pc.FINAL_FILE).read_text(encoding="utf-8"))["keep"] == {"1": [second], "2": []}
+    assert len(list(rep.glob("archive_*/" + pc.FINAL_FILE))) == 1
+    other = root.parent / "mine.json"
+    other.write_text(json.dumps(dict(old, saved_at="2026-12-02T00:00:00.000Z", keep={"1": [], "2": ["IMG_0009.JPG"]})), encoding="utf-8")
+    run_cli(monkeypatch, "apply", root, "--decisions", other)
+    now = json.loads((rep / pc.FINAL_FILE).read_text(encoding="utf-8"))
+    assert now["keep"] == {"1": [], "2": ["IMG_0009.JPG"]} and now["saved_at"] == "2026-12-02T00:00:00.000Z"
+
+
+def test_analyze_does_not_discard_an_applied_folder(tmp_path, cfg, monkeypatch, capsys):
+    conf = tmp_path / "config.yaml"
+    conf.write_text(yaml.safe_dump({k: cfg[k] for k in ("scoring", "quality", "selection", "ai")}), encoding="utf-8")
+    root = tmp_path / "trip"
+    for i in range(2):
+        make_photo(root / "day1" / f"P{i}.JPG", scene=1, time=f"2026:01:01 10:00:0{i}")
+    run_cli(monkeypatch, "analyze", root, "--subfolders", "--config", conf)
+    run_cli(monkeypatch, "apply", root, "--subfolders", "--use", "local", "--config", conf)
+    old = (root / "day1/cull_report/manifest.json").read_bytes()
+    make_photo(root / "day1" / "NEW.JPG", scene=3)
+    make_photo(root / "day2" / "Q.JPG", scene=2)
+    capsys.readouterr()
+    run_cli(monkeypatch, "analyze", root, "--subfolders", "--config", conf)
+    out = capsys.readouterr().out
+    assert "已经 apply 过" in out and "1 张没分析过的照片: NEW.JPG" in out
+    assert (root / "day1/cull_report/manifest.json").read_bytes() == old and (root / "day2/cull_report/manifest.json").exists()
+    for argv in (("analyze", root / "day1"), (root / "day1", "--ai", "off", "--action", "move")):
+        with pytest.raises(SystemExit, match="--redo"):
+            run_cli(monkeypatch, *argv, "--config", conf)
+    run_cli(monkeypatch, "analyze", root / "day1", "--redo", "--config", conf)
+    assert (root / "day1/cull_report/manifest.json").read_bytes() != old
+    assert len(list((root / "day1/cull_report").glob("archive_*/manifest.json"))) == 1
+    run_cli(monkeypatch, "undo", root / "day1", "--config", conf)
+    run_cli(monkeypatch, "analyze", root / "day1", "--config", conf)  # 撤销之后可以照常重新分析
+
+
+def test_nothing_left_to_judge_after_photos_are_deleted(burst, cfg, monkeypatch, capsys):
+    root, rep, _, _ = burst
+    run_cli(monkeypatch, "apply", root, "--use", "local")
+    shutil.rmtree(root / "review")
+    capsys.readouterr()
+    run_cli(monkeypatch, "pending", root)
+    out = capsys.readouterr().out
+    assert "相似组取舍: 共 0 组" in out and "单张复核:   共 1 张, 剩余 1 张" in out
+
+
+@pytest.mark.parametrize("value", ["D:/keep", "/keep", "../keep", "", "."])
+def test_keep_folder_must_be_inside_the_photo_folder(tmp_path, value):
+    (tmp_path / "config.yaml").write_text(yaml.safe_dump({"output": {"keep_dir": value}}), encoding="utf-8")
+    if value == "D:/keep" and pc.sys.platform != "win32":
+        return
+    with pytest.raises(SystemExit, match="keep_dir"):
+        pc.load_config(str(tmp_path / "config.yaml"))
+
+
+def test_raw_only_photo_can_be_viewed_after_apply(tmp_path, cfg, capsys):
+    jpg = make_photo(tmp_path / "src" / "x.jpg", scene=1)
+    root = tmp_path / "trip"
+    root.mkdir()
+    (root / "a.raf").write_bytes(b"FUJIFILMCCD-RAW " + b"\0" * 100 + jpg.read_bytes())
+    rep = root / "cull_report"
+    manifest, groups = pc.do_analyze(root, rep, cfg, "off")
+    decide(groups, {"a.raf"})
+    pc.apply_actions(groups, root, cfg["output"], "move")
+    assert names(root) == ["keep/a.raf"]
+    pc.write_review_html(root, rep, manifest, pc.load_manifest(root, rep)[1])
+    capsys.readouterr()
+    threading.Thread(target=lambda: pc.serve_review(root, rep, manifest, False, 0), daemon=True).start()
+    out = ""
+    while "http://" not in out:
+        time.sleep(0.05)
+        out += capsys.readouterr().out
+    base = out.split("[审阅] ")[1].split("/cull_report/")[0]
+    assert get(base + "/__preview__?f=keep/a.raf") == 200
+    for bad in ("a.raf", "../src/x.jpg", "keep/../../src/x.jpg", "cull_report/manifest.json", str(jpg)):
+        assert get(base + "/__preview__?f=" + urllib.parse.quote(bad)) == 404, bad
+    assert post(base + "/__save__", {"manifest_created": manifest["created"], "root": manifest["root"], "keep": {}}) == 200
+
+
+def test_sheets_are_rebuilt_when_needed(burst, cfg, monkeypatch, capsys):
+    root, rep, _, groups = burst
+    run_cli(monkeypatch, "apply", root, "--use", "local")
+    run_cli(monkeypatch, "undo", root)
+    assert not (rep / "sheets").exists()
+    run_cli(monkeypatch, "pending", root)
+    assert [(rep / g.sheet).is_file() for g in groups] == [True, False], "只重建这一批要看的"
+    batch(rep, {"1": {"keep": [1], "reason": "x"}})
+    run_cli(monkeypatch, "pending", root)
+    assert (rep / groups[1].sheet).is_file()
+
+
 def test_review_port_is_not_shared(burst):
     root, rep, manifest, groups = burst
     pc.write_review_html(root, rep, manifest, groups)
@@ -672,7 +1064,7 @@ def test_cli_flow(tmp_path, cfg, monkeypatch, capsys):
     assert "全部文件夹评判完成" in capsys.readouterr().out
     run_cli(monkeypatch, "apply", root, "--subfolders", "--use", "ai", "--action", "move", "--config", conf)
     for day in ("day1", "day2"):
-        assert len(list((root / day / "keep").iterdir())) == len(list((root / day / "review").iterdir())) == 1
+        assert len(list((root / day).glob("*.JPG"))) == len(list((root / day / "review").iterdir())) == 1
     run_cli(monkeypatch, "undo", root, "--subfolders", "--config", conf)
     assert names(root) == ["day1/P0.JPG", "day1/P1.JPG", "day2/P0.JPG", "day2/P1.JPG"]
 
@@ -688,10 +1080,10 @@ def test_apply_and_review_say_what_is_not_saved(burst, monkeypatch, capsys):
     run_cli(monkeypatch, "apply", root, "--action", "report")  # 草稿比保存的旧, 不必提醒
     assert "还没点" not in capsys.readouterr().out
     run_cli(monkeypatch, "review", root, "--no-serve")
-    assert "undo" not in capsys.readouterr().out
+    assert "已经 apply 过" not in capsys.readouterr().out
     run_cli(monkeypatch, "apply", root)
     run_cli(monkeypatch, "review", root, "--no-serve")
-    assert "4 张照片已不在原位置" in capsys.readouterr().out
+    assert "已经 apply 过" in capsys.readouterr().out
 
 
 def test_folder_analysed_with_the_old_plant_mode(burst, monkeypatch, capsys):
